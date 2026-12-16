@@ -19,7 +19,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check and extract source ZIP
+      - name: Extract Fortnite View source
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -27,30 +27,26 @@ jobs:
           mkdir -p source
 
           mapfile -t ZIP_FILES < <(
-            find . -maxdepth 1 -type f -iname "*.zip" -print
+            find . -maxdepth 1 -type f \
+              -iname "FortniteView-1.4.0-source.zip"
           )
 
           if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
-            echo "ERROR: Expected exactly one source ZIP."
-            echo "Found: ${#ZIP_FILES[@]}"
-            printf '%s\n' "${ZIP_FILES[@]}"
+            echo "ERROR: FortniteView 1.4.0 ZIP not found."
             exit 1
           fi
-
-          echo "Source ZIP: ${ZIP_FILES[0]}"
 
           unzip -t "${ZIP_FILES[0]}"
           unzip -q "${ZIP_FILES[0]}" -d source
 
           mapfile -t PROJECTS < <(
-            find source -type f -name settings.gradle.kts \
-              -not -path "*/.gradle/*" \
+            find source -type f \
+              -name settings.gradle.kts \
               -printf '%h\n'
           )
 
           if [ "${#PROJECTS[@]}" -ne 1 ]; then
-            echo "ERROR: Expected exactly one Gradle project."
-            echo "Found: ${#PROJECTS[@]}"
+            echo "ERROR: Expected one Gradle project."
             printf '%s\n' "${PROJECTS[@]}"
             exit 1
           fi
@@ -63,37 +59,26 @@ jobs:
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Project detected successfully:"
-          echo "$PROJECT_DIR"
-
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-          yes | sdkmanager --licenses >/dev/null || true
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-          cache-cleanup: always
 
-      - name: Validate source files
+      - name: Validate project
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -102,9 +87,9 @@ jobs:
           test -s "$PROJECT_DIR/app/src/main/java/com/fortniteview/app/AspectHook.kt"
           test -s "$PROJECT_DIR/app/src/main/assets/xposed_init"
 
-          echo "Source files found."
+          echo "Project files verified."
 
-      - name: Build debug APK
+      - name: Build APK
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -124,17 +109,16 @@ jobs:
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
 
           if [ ! -s "$APK" ]; then
-            echo "ERROR: APK was not generated."
+            echo "ERROR: APK missing or empty."
             exit 1
           fi
-
-          echo "APK generated successfully."
-          ls -lh "$APK"
 
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
             verify --verbose "$APK"
 
+          echo "APK build and signature verification succeeded."
           sha256sum "$APK"
+          ls -lh "$APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
