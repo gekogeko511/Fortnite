@@ -1,3 +1,4 @@
+
 name: Build Fortnite View 1.4.0
 
 on:
@@ -26,7 +27,7 @@ jobs:
           ZIP="./FortniteView-1.4.0-source.zip"
 
           if [ ! -f "$ZIP" ]; then
-            echo "ERROR: FortniteView-1.4.0-source.zip not found."
+            echo "ERROR: Source ZIP not found."
             exit 1
           fi
 
@@ -61,28 +62,59 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Detect preinstalled Android SDK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          if [ ! -d "$SDK" ]; then
+            echo "ERROR: Android SDK directory not found: $SDK"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null | sort -V | tail -n1)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found."
+            exit 1
+          fi
+
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+          echo "Android SDK: $SDK"
+          echo "SDK Manager: $SDKMANAGER"
 
       - name: Accept Android SDK licenses
         shell: bash
         run: |
           set -Eeuo pipefail
-          yes | sdkmanager --licenses || true
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses || true
 
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          sdkmanager --install "platform-tools"
-          sdkmanager --install "platforms;android-35"
-          sdkmanager --install "build-tools;35.0.0"
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            --install "platform-tools"
+
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            --install "platforms;android-35"
+
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            --install "build-tools;35.0.0"
 
           test -d "$ANDROID_HOME/platforms/android-35"
           test -d "$ANDROID_HOME/build-tools/35.0.0"
 
-          echo "Android SDK installation successful."
+          echo "Android SDK packages installed."
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
@@ -112,7 +144,7 @@ jobs:
             --warning-mode all \
             clean assembleDebug
 
-      - name: Verify generated APK
+      - name: Verify APK
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -127,9 +159,10 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
             verify --verbose "$APK"
 
-          echo "APK verification successful."
           sha256sum "$APK"
           ls -lh "$APK"
+
+          echo "APK verification successful."
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -138,3 +171,4 @@ jobs:
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+q
