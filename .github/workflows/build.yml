@@ -102,6 +102,60 @@ jobs:
             "$APK" > jadx.log 2>&1 || true
           tail -n 5 jadx.log
 
+      - name: Patch JADX leftovers
+        run: |
+          python3 - <<'PY'
+          import re, glob
+          f = glob.glob('project/**/FocusRoutines.java', recursive=True)[0]
+          s = open(f, encoding='utf-8').read()
+
+          KEYWORDS = """private static void keyWords(CharSequence charSequence, ArrayList<String> arrayList) {
+                  int length = charSequence.length();
+                  int prev = 0;
+                  int start = 0;
+                  for (int i2 = 0; i2 < length; i2++) {
+                      char charAt = charSequence.charAt(i2);
+                      int kind;
+                      if (Character.isLetter(charAt)) {
+                          kind = 1;
+                      } else {
+                          kind = Character.isDigit(charAt) ? 2 : 0;
+                      }
+                      boolean camel = kind == 1 && prev != 0 && Character.isUpperCase(charAt) && Character.isLowerCase(charSequence.charAt(i2 - 1));
+                      if (kind != prev || camel) {
+                          if (prev != 0 && i2 > start) {
+                              arrayList.add(charSequence.subSequence(start, i2).toString().toLowerCase(Locale.ROOT));
+                          }
+                          prev = kind;
+                          start = i2;
+                      }
+                  }
+                  if (prev != 0 && length > start) {
+                      arrayList.add(charSequence.subSequence(start, length).toString().toLowerCase(Locale.ROOT));
+                  }
+              }"""
+
+          sig = 'private static void keyWords(CharSequence charSequence, ArrayList<String> arrayList) {'
+          i = s.index(sig)
+          depth = 0
+          j = s.index('{', i)
+          while True:
+              c = s[j]
+              if c == '{': depth += 1
+              elif c == '}':
+                  depth -= 1
+                  if depth == 0: break
+              j += 1
+          s = s[:i] + KEYWORDS + s[j+1:]
+
+          s = s.replace('?? adapter = adapterView.getAdapter();', 'android.widget.Adapter adapter = adapterView.getAdapter();')
+          s = s.replace('if (adapter != 0) {', 'if (adapter != null) {')
+          open(f, 'w', encoding='utf-8').write(s)
+          print('patched', f)
+          PY
+          echo "Remaining '?? ' leftovers:"
+          grep -rn --include=*.java -E '^\s*\?\? ' project/app/src || echo none
+
       - name: Gradle files
         run: |
           cd project
