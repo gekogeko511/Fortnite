@@ -24,14 +24,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # Install only platform-tools here. The old "tools" SDK package
+      # requested by the action by default is no longer available.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install Android Build Tools
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager "build-tools;35.0.0"
+          sdkmanager --install "build-tools;35.0.0"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/zipalign"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/aapt2"
           echo "BT=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
 
       - name: Download Apktool 2.9.3
@@ -48,10 +55,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Prefer an already extracted project.
           PROJECT_YML="$(find . -type f -name apktool.yml -not -path './.git/*' -print -quit || true)"
 
-          # Otherwise, extract the first ZIP that contains apktool.yml.
           if [ -z "$PROJECT_YML" ]; then
             while IFS= read -r -d '' ZIP_FILE; do
               if unzip -Z1 "$ZIP_FILE" | grep -qE '(^|/)apktool.yml$'; then
@@ -151,8 +156,6 @@ jobs:
           "$BT/aapt2" dump badging dist/ControlCenter.apk > dist/badging.txt
           head -5 dist/badging.txt
 
-          # This matches the package ID in the workflow you supplied.
-          # Change it only if the AndroidManifest.xml package was intentionally changed.
           if ! grep -q "package: name='dev.flexy.controlcenter'" dist/badging.txt; then
             echo "::error::Unexpected APK package name. Expected dev.flexy.controlcenter."
             cat dist/badging.txt
