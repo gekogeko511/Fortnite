@@ -22,13 +22,31 @@ jobs:
             https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
           java -jar apktool.jar --version
 
+      - name: Locate project (unzip the uploaded project ZIP if needed)
+        run: |
+          find . -name '*.zip' -not -path './.git/*' | while read -r z; do
+            if unzip -l "$z" | grep -q "apktool.yml"; then
+              echo "Unzipping project archive: $z"
+              unzip -q -o "$z" -d "$(dirname "$z")/_project"
+            fi
+          done
+          Y=$(find . -name apktool.yml -not -path './.git/*' | head -1)
+          if [ -z "$Y" ]; then
+            echo "::error::No apktool.yml found (neither extracted nor inside a ZIP). Repository contents:"
+            find . -maxdepth 3 -not -path './.git*' | head -50
+            exit 1
+          fi
+          PROJ=$(dirname "$Y")
+          echo "Project directory: $PROJ"
+          echo "PROJ=$PROJ" >> $GITHUB_ENV
+
       - name: Rebuild with Apktool (smali assembly + resources)
         run: |
           set -o pipefail
-          mkdir -p dist
-          rm -rf build
-          java -jar apktool.jar b -f . -o dist/ControlCenter-unsigned.apk 2>&1 | tee dist/build.log
-          if grep -qiE "error|exception|could not" dist/build.log; then
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          rm -rf "$PROJ/build"
+          java -jar apktool.jar b -f "$PROJ" -o "$GITHUB_WORKSPACE/dist/ControlCenter-unsigned.apk" 2>&1 | tee "$GITHUB_WORKSPACE/dist/build.log"
+          if grep -qiE "error|exception|could not" "$GITHUB_WORKSPACE/dist/build.log"; then
             echo "::error::Apktool reported errors - see build.log"; exit 1
           fi
 
