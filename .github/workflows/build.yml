@@ -1,186 +1,187 @@
 name: Build Control Center APK
 
 on:
-workflow_dispatch:
-push:
-branches:
-- main
-- master
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
 
 permissions:
-contents: read
+  contents: read
 
 jobs:
-build:
-runs-on: ubuntu-latest
+  build:
+    runs-on: ubuntu-latest
 
-steps:
-  - name: Checkout repository
-    uses: actions/checkout@v4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  - name: Set up Java 17
-    uses: actions/setup-java@v4
-    with:
-      distribution: temurin
-      java-version: '17'
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
-  - name: Set up Android SDK
-    uses: android-actions/setup-android@v3
-    with:
-      packages: platform-tools
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
-  - name: Install Android Build Tools
-    shell: bash
-    run: |
-      set -euo pipefail
-      sdkmanager --install "build-tools;35.0.0"
-      test -x "$ANDROID_HOME/build-tools/35.0.0/zipalign"
-      test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
-      test -x "$ANDROID_HOME/build-tools/35.0.0/aapt2"
-      echo "BT=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
+      - name: Install Android Build Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install "build-tools;35.0.0"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/zipalign"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          echo "BT=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
 
-  - name: Download Apktool 2.9.3
-    shell: bash
-    run: |
-      set -euo pipefail
-      curl -fL --retry 3 --retry-delay 2 \
-        -o apktool.jar \
-        https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
-      java -jar apktool.jar --version
+      - name: Download Apktool 2.9.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 2 \
+            -o apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
+          java -jar apktool.jar --version
 
-  - name: Find and extract Apktool project
-    shell: bash
-    run: |
-      set -euo pipefail
+      - name: Find and extract Apktool project
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      PROJECT_YML="$(find . -type f -name apktool.yml -not -path './.git/*' -print -quit || true)"
+          PROJECT_YML="$(find . -type f -name apktool.yml -not -path './.git/*' -print -quit || true)"
 
-      if [ -z "$PROJECT_YML" ]; then
-        while IFS= read -r -d '' ZIP_FILE; do
-          if unzip -Z1 "$ZIP_FILE" | grep -qE '(^|/)apktool.yml$'; then
-            echo "Extracting project archive: $ZIP_FILE"
-            mkdir -p extracted_project
-            unzip -q -o "$ZIP_FILE" -d extracted_project
-            PROJECT_YML="$(find extracted_project -type f -name apktool.yml -print -quit || true)"
-            if [ -n "$PROJECT_YML" ]; then
-              break
-            fi
+          if [ -z "$PROJECT_YML" ]; then
+            while IFS= read -r -d '' ZIP_FILE; do
+              if unzip -Z1 "$ZIP_FILE" | grep -qE '(^|/)apktool.yml$'; then
+                echo "Extracting project archive: $ZIP_FILE"
+                mkdir -p extracted_project
+                unzip -q -o "$ZIP_FILE" -d extracted_project
+                PROJECT_YML="$(find extracted_project -type f -name apktool.yml -print -quit || true)"
+                if [ -n "$PROJECT_YML" ]; then
+                  break
+                fi
+              fi
+            done < <(find . -type f -name '*.zip' -not -path './.git/*' -print0)
           fi
-        done < <(find . -type f -name '*.zip' -not -path './.git/*' -print0)
-      fi
 
-      if [ -z "$PROJECT_YML" ]; then
-        echo "::error::Could not find apktool.yml in the repository or any ZIP archive."
-        find . -maxdepth 4 -not -path './.git*' -print | head -100
-        exit 1
-      fi
+          if [ -z "$PROJECT_YML" ]; then
+            echo "::error::Could not find apktool.yml in the repository or any ZIP archive."
+            echo "Repository files:"
+            find . -maxdepth 4 -not -path './.git*' -print | head -100
+            exit 1
+          fi
 
-      PROJECT_DIR="$(dirname "$PROJECT_YML")"
-      echo "Found Apktool project: $PROJECT_DIR"
-      echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          PROJECT_DIR="$(dirname "$PROJECT_YML")"
+          echo "Found Apktool project: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-  - name: Build unsigned APK
-    shell: bash
-    run: |
-      set -euo pipefail
-      mkdir -p dist
-      java -jar apktool.jar b -f "$PROJECT_DIR" \
-        -o "$GITHUB_WORKSPACE/dist/ControlCenter-unsigned.apk" \
-        2>&1 | tee "$GITHUB_WORKSPACE/dist/build.log"
-      test -s dist/ControlCenter-unsigned.apk
+      - name: Build unsigned APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          java -jar apktool.jar b -f "$PROJECT_DIR" \
+            -o "$GITHUB_WORKSPACE/dist/ControlCenter-unsigned.apk" \
+            2>&1 | tee "$GITHUB_WORKSPACE/dist/build.log"
+          test -s dist/ControlCenter-unsigned.apk
 
-  - name: Align APK
-    shell: bash
-    run: |
-      set -euo pipefail
-      "$BT/zipalign" -f -p 4 \
-        dist/ControlCenter-unsigned.apk \
-        dist/ControlCenter-aligned.apk
-      "$BT/zipalign" -c -v 4 dist/ControlCenter-aligned.apk
+      - name: Align APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$BT/zipalign" -f -p 4 \
+            dist/ControlCenter-unsigned.apk \
+            dist/ControlCenter-aligned.apk
+          "$BT/zipalign" -c -v 4 dist/ControlCenter-aligned.apk
 
-  - name: Sign APK
-    shell: bash
-    env:
-      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-    run: |
-      set -euo pipefail
+      - name: Sign APK
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
 
-      if [ -n "${KEYSTORE_BASE64:-}" ]; then
-        if [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ]; then
-          echo "::error::KEYSTORE_PASSWORD and KEY_ALIAS are required when KEYSTORE_BASE64 is configured."
-          exit 1
-        fi
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            if [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ]; then
+              echo "::error::KEYSTORE_PASSWORD and KEY_ALIAS are required when KEYSTORE_BASE64 is configured."
+              exit 1
+            fi
 
-        printf '%s' "$KEYSTORE_BASE64" | base64 --decode > release.jks
-        test -s release.jks
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > release.jks
+            test -s release.jks
 
-        "$BT/apksigner" sign \
-          --ks release.jks \
-          --ks-key-alias "$KEY_ALIAS" \
-          --ks-pass env:KEYSTORE_PASSWORD \
-          --out dist/ControlCenter.apk \
-          dist/ControlCenter-aligned.apk
-      else
-        echo "::warning::No release keystore configured. A temporary key will be used; this APK cannot update an installation signed with a different key."
-        keytool -genkeypair \
-          -keystore temporary-debug.jks \
-          -storepass android \
-          -keypass android \
-          -alias controlcenter \
-          -keyalg RSA \
-          -keysize 2048 \
-          -validity 10000 \
-          -dname "CN=Control Center Development"
+            "$BT/apksigner" sign \
+              --ks release.jks \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KEYSTORE_PASSWORD \
+              --out dist/ControlCenter.apk \
+              dist/ControlCenter-aligned.apk
+          else
+            echo "::warning::No release keystore configured. A temporary key will be used; this APK cannot update an installation signed with a different key."
+            keytool -genkeypair \
+              -keystore temporary-debug.jks \
+              -storepass android \
+              -keypass android \
+              -alias controlcenter \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Control Center Development"
 
-        "$BT/apksigner" sign \
-          --ks temporary-debug.jks \
-          --ks-key-alias controlcenter \
-          --ks-pass pass:android \
-          --key-pass pass:android \
-          --out dist/ControlCenter.apk \
-          dist/ControlCenter-aligned.apk
-      fi
+            "$BT/apksigner" sign \
+              --ks temporary-debug.jks \
+              --ks-key-alias controlcenter \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --out dist/ControlCenter.apk \
+              dist/ControlCenter-aligned.apk
+          fi
 
-      "$BT/apksigner" verify --verbose dist/ControlCenter.apk
+          "$BT/apksigner" verify --verbose dist/ControlCenter.apk
 
-  - name: Verify APK contents
-    shell: bash
-    run: |
-      set -euo pipefail
+      - name: Verify APK contents
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      "$BT/aapt2" dump badging dist/ControlCenter.apk > dist/badging.txt
-      head -5 dist/badging.txt
+          "$BT/aapt2" dump badging dist/ControlCenter.apk > dist/badging.txt
+          head -5 dist/badging.txt
 
-      if ! grep -q "package: name='com.controlcenter.lite'" dist/badging.txt; then
-        echo "::error::Unexpected APK package name. Expected com.controlcenter.lite."
-        cat dist/badging.txt
-        exit 1
-      fi
+          if ! grep -q "package: name='com.controlcenter.lite'" dist/badging.txt; then
+            echo "::error::Unexpected APK package name. Expected com.controlcenter.lite."
+            cat dist/badging.txt
+            exit 1
+          fi
 
-      if ! unzip -Z1 dist/ControlCenter.apk | grep -qE '^classes([0-9]+)?\.dex$'; then
-        echo "::error::No DEX file found in the rebuilt APK."
-        exit 1
-      fi
+          if ! unzip -Z1 dist/ControlCenter.apk | grep -qE '^classes([0-9]+)?\.dex$'; then
+            echo "::error::No DEX file found in the rebuilt APK."
+            exit 1
+          fi
 
-      if ! unzip -Z1 dist/ControlCenter.apk | grep -q 'xposed_init'; then
-        echo "::error::Xposed entry file (xposed_init) was not found."
-        exit 1
-      fi
+          if ! unzip -Z1 dist/ControlCenter.apk | grep -q 'xposed_init'; then
+            echo "::error::Xposed entry file (xposed_init) was not found."
+            exit 1
+          fi
 
-      "$BT/apksigner" verify --verbose dist/ControlCenter.apk
-      echo "APK checks passed."
+          "$BT/apksigner" verify --verbose dist/ControlCenter.apk
+          echo "APK checks passed."
 
-  - name: Upload build artifacts
-    if: always()
-    uses: actions/upload-artifact@v4
-    with:
-      name: ControlCenter-apk
-      path: |
-        dist/ControlCenter.apk
-        dist/ControlCenter-unsigned.apk
-        dist/build.log
-        dist/badging.txt
-      if-no-files-found: warn
-      retention-days: 30
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ControlCenter-apk
+          path: |
+            dist/ControlCenter.apk
+            dist/ControlCenter-unsigned.apk
+            dist/build.log
+            dist/badging.txt
+          if-no-files-found: warn
+          retention-days: 30
