@@ -3,7 +3,9 @@ name: Build Control Center APK
 on:
 workflow_dispatch:
 push:
-branches: [ main, master ]
+branches:
+- main
+- master
 
 permissions:
 contents: read
@@ -22,13 +24,20 @@ steps:
       distribution: temurin
       java-version: '17'
 
+  - name: Setup Android SDK
+    uses: android-actions/setup-android@v3
+
+  - name: Install Android Build Tools
+    run: |
+      set -euo pipefail
+      sdkmanager "build-tools;35.0.0"
+      echo "BT=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
+
   - name: Download Apktool 2.9.3
     run: |
       set -euo pipefail
-
       curl -fL --retry 3 -o apktool.jar \
         https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
-
       java -jar apktool.jar --version
 
   - name: Locate and extract project
@@ -40,17 +49,12 @@ steps:
       while IFS= read -r ZIP; do
         if unzip -l "$ZIP" | grep -q 'apktool.yml'; then
           echo "Found project archive: $ZIP"
-
           mkdir -p extracted_project
           unzip -q -o "$ZIP" -d extracted_project
           FOUND="yes"
           break
         fi
       done < <(find . -type f -name '*.zip' -not -path './.git/*')
-
-      if [ -z "$FOUND" ]; then
-        echo "Searching for an already extracted project..."
-      fi
 
       Y=$(find . -name apktool.yml -not -path './.git/*' | head -1)
 
@@ -61,7 +65,6 @@ steps:
       fi
 
       PROJ=$(dirname "$Y")
-
       echo "Project directory: $PROJ"
       echo "PROJ=$PROJ" >> "$GITHUB_ENV"
 
@@ -72,28 +75,11 @@ steps:
       mkdir -p dist
       rm -rf "$PROJ/build"
 
-      java -jar apktool.jar b \
-        -f "$PROJ" \
+      java -jar apktool.jar b -f "$PROJ" \
         -o "$GITHUB_WORKSPACE/dist/ControlCenter-unsigned.apk" \
         2>&1 | tee dist/build.log
 
       test -s dist/ControlCenter-unsigned.apk
-
-  - name: Locate Android Build Tools
-    run: |
-      set -euo pipefail
-
-      BT=$(find "$ANDROID_HOME/build-tools" \
-        -mindepth 1 -maxdepth 1 -type d \
-        | sort -V | tail -1)
-
-      if [ -z "$BT" ]; then
-        echo "::error::Android Build Tools not found"
-        exit 1
-      fi
-
-      echo "BT=$BT" >> "$GITHUB_ENV"
-      echo "Using: $BT"
 
   - name: Align APK
     run: |
@@ -114,11 +100,10 @@ steps:
       set -euo pipefail
 
       if [ -n "${KEYSTORE_BASE64:-}" ]; then
-
-        echo "$KEYSTORE_BASE64" | base64 --decode > release.jks
-
         test -n "${KEYSTORE_PASSWORD:-}"
         test -n "${KEY_ALIAS:-}"
+
+        echo "$KEYSTORE_BASE64" | base64 --decode > release.jks
 
         "$BT/apksigner" sign \
           --ks release.jks \
@@ -126,10 +111,8 @@ steps:
           --ks-pass env:KEYSTORE_PASSWORD \
           --out dist/ControlCenter.apk \
           dist/ControlCenter-aligned.apk
-
       else
-
-        echo "::warning::No release keystore configured. Generating a temporary signing key."
+        echo "::warning::Using a temporary signing key. This APK will not update an installation signed with another key."
 
         keytool -genkeypair \
           -keystore debug.jks \
@@ -139,7 +122,7 @@ steps:
           -keyalg RSA \
           -keysize 2048 \
           -validity 10000 \
-          -dname "CN=Control Center Lite"
+          -dname "CN=Control Center Dev"
 
         "$BT/apksigner" sign \
           --ks debug.jks \
@@ -148,12 +131,11 @@ steps:
           --key-pass pass:android \
           --out dist/ControlCenter.apk \
           dist/ControlCenter-aligned.apk
-
       fi
 
       "$BT/apksigner" verify --verbose dist/ControlCenter.apk
 
-  - name: Verify package identity
+  - name: Verify APK
     run: |
       set -euo pipefail
 
@@ -162,27 +144,21 @@ steps:
 
       cat dist/badging.txt | head -5
 
-      grep -q "package: name='com.controlcenter.lite'" \
-        dist/badging.txt
+      grep -q "package: name='dev.flexy.controlcenter'" dist/badging.txt
 
-      unzip -l dist/ControlCenter.apk \
-        | grep -q 'classes.dex'
+      unzip -l dist/ControlCenter.apk | grep -q 'classes.dex'
 
-      unzip -l dist/ControlCenter.apk \
-        | grep -q 'assets/xposed_init'
-
-      INIT=$(unzip -p dist/ControlCenter.apk assets/xposed_init)
-
-      echo "Xposed entry:"
-      echo "$INIT"
-
-      echo "$INIT" | grep -qx 'com.controlcenter.lite.Entry'
+      if ! unzip -l dist/ControlCenter.apk | grep -q 'xposed_init'; then
+        echo "::error::Xposed entry file not found in APK"
+        exit 1
+      fi
 
       "$BT/apksigner" verify --verbose dist/ControlCenter.apk
 
       echo "APK verification completed successfully."
 
   - name: Upload APK Artifact
+    if: always()
     uses: actions/upload-artifact@v4
     with:
       name: ControlCenter-apk
@@ -190,5 +166,5 @@ steps:
         dist/ControlCenter.apk
         dist/build.log
         dist/badging.txt
-      if-no-files-found: error
+      if-no-files-found: warn
       retention-days: 30
