@@ -1,6 +1,6 @@
 name: Build
 
-# Put the .zip file itself in the repo root (do not extract it).
+# Put the .zip (containing the APK) in the repo root, as-is.
 # Put this file at .github/workflows/build.yml
 
 on:
@@ -9,7 +9,11 @@ on:
     branches: [ main, master ]
 
 jobs:
-  build:
+  # ---------------------------------------------------------------
+  # Job 1: lossless rebuild (apktool/smali). Behavior identical to the
+  # original APK. This is the job that is expected to always succeed.
+  # ---------------------------------------------------------------
+  rebuild:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,44 +23,89 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Unzip the uploaded zip
+      - name: Find the APK inside the zip
         run: |
-          ZIP=$(ls -1 *.zip | head -n1)
-          echo "Using: $ZIP"
+          ZIP=""
+          for z in *.zip; do
+            if unzip -l "$z" | grep -qi '\.apk$'; then ZIP="$z"; fi
+          done
+          echo "Using zip: $ZIP"
+          [ -n "$ZIP" ] || { echo "No zip with an APK found in repo root"; exit 1; }
           mkdir -p work && unzip -q -o "$ZIP" -d work
-          find work -maxdepth 3 | head -50
+          APK=$(find work -iname "*.apk" | head -n1)
+          echo "APK=$APK" >> $GITHUB_ENV
+          echo "APK: $APK"
 
-      - name: Locate project or APK
-        id: find
+      - name: Install apktool
+        run: curl -L -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
+
+      - name: Decode and rebuild
         run: |
-          GRADLE=$(find work -name settings.gradle -o -name settings.gradle.kts | head -n1)
-          if [ -n "$GRADLE" ]; then
-            echo "mode=project" >> $GITHUB_OUTPUT
-            echo "dir=$(dirname "$GRADLE")" >> $GITHUB_OUTPUT
-          else
-            APK=$(find work -name "*.apk" | head -n1)
-            echo "mode=apk" >> $GITHUB_OUTPUT
-            echo "apk=$APK" >> $GITHUB_OUTPUT
-          fi
+          set +e
+          build() {
+            java -jar apktool.jar d -f $1 -o smali_src "$APK" && \
+            java -jar apktool.jar b smali_src -o rebuilt-unsigned.apk
+          }
+          build "" || { echo "--- retry with raw resources (-r) ---"; rm -rf smali_src; build "-r"; } || exit 1
+          ls -la rebuilt-unsigned.apk
 
-      - name: Decompile APK to project (JADX)
-        if: steps.find.outputs.mode == 'apk'
+      - name: Align and sign (debug key)
+        run: |
+          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -n1)
+          keytool -genkeypair -keystore debug.jks -alias debug -storepass android -keypass android \
+            -dname "CN=Debug" -keyalg RSA -keysize 2048 -validity 10000
+          $BT/zipalign -f 4 rebuilt-unsigned.apk aligned.apk
+          $BT/apksigner sign --ks debug.jks --ks-pass pass:android --out ControlCenter-rebuilt.apk aligned.apk
+          $BT/apksigner verify ControlCenter-rebuilt.apk && echo "signature OK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rebuilt-apk
+          path: ControlCenter-rebuilt.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smali-source
+          path: smali_src
+
+  # ---------------------------------------------------------------
+  # Job 2: best-effort Java source (JADX). May fail to compile; it never
+  # fails the workflow. Use the logs to fix it step by step.
+  # ---------------------------------------------------------------
+  java-source:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Find the APK inside the zip
+        run: |
+          ZIP=""
+          for z in *.zip; do
+            if unzip -l "$z" | grep -qi '\.apk$'; then ZIP="$z"; fi
+          done
+          mkdir -p work && unzip -q -o "$ZIP" -d work
+          echo "APK=$(find work -iname '*.apk' | head -n1)" >> $GITHUB_ENV
+
+      - name: Decompile (JADX)
         run: |
           curl -L -o jadx.zip https://github.com/skylot/jadx/releases/download/v1.5.0/jadx-1.5.0.zip
           unzip -q jadx.zip -d jadx
           mkdir -p project
-          ./jadx/bin/jadx -e -d project --show-bad-code "${{ steps.find.outputs.apk }}" > jadx.log 2>&1 || true
-          tail -n 20 jadx.log
-          find project -maxdepth 3 | head -40
+          ./jadx/bin/jadx -e -d project --show-bad-code \
+            --no-inline-anonymous --no-inline-methods --no-replace-consts \
+            "$APK" > jadx.log 2>&1 || true
+          tail -n 5 jadx.log
 
-      - name: Write known-good Gradle files (APK mode)
-        if: steps.find.outputs.mode == 'apk'
+      - name: Gradle files
         run: |
           cd project
-          APP=app
-          [ -d "$APP/src/main" ] || { echo "Unexpected layout:"; find . -maxdepth 4; exit 1; }
-          sed -i -E '0,/<manifest/ s/ package="[^"]*"//' $APP/src/main/AndroidManifest.xml || true
-
+          sed -i -E '0,/<manifest/ s/ package="[^"]*"//' app/src/main/AndroidManifest.xml || true
           cat > settings.gradle <<'EOF'
           pluginManagement {
               repositories { google(); mavenCentral(); gradlePluginPortal() }
@@ -72,21 +121,17 @@ jobs:
           rootProject.name = 'ControlCenter'
           include ':app'
           EOF
-
           cat > build.gradle <<'EOF'
           plugins {
               id 'com.android.application' version '8.5.2' apply false
           }
           EOF
-
           cat > gradle.properties <<'EOF'
           org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
           android.useAndroidX=false
           android.nonTransitiveRClass=false
-          android.enableJetifier=false
           EOF
-
-          cat > $APP/build.gradle <<'EOF'
+          cat > app/build.gradle <<'EOF'
           plugins { id 'com.android.application' }
           android {
               namespace 'dev.flexy.controlcenter'
@@ -98,7 +143,6 @@ jobs:
                   versionCode 331
                   versionName '3.31'
               }
-              buildTypes { release { minifyEnabled false } }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
@@ -110,51 +154,24 @@ jobs:
           }
           EOF
 
-      - name: Set project dir
-        id: proj
-        run: |
-          if [ "${{ steps.find.outputs.mode }}" = "project" ]; then
-            echo "dir=${{ steps.find.outputs.dir }}" >> $GITHUB_OUTPUT
-          else
-            echo "dir=project" >> $GITHUB_OUTPUT
-          fi
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Accept Android licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-
-      - name: Build debug APK
-        id: build
-        continue-on-error: true
-        working-directory: ${{ steps.proj.outputs.dir }}
+      - name: Build
+        working-directory: project
         run: |
-          if [ -x ./gradlew ]; then ./gradlew assembleDebug --stacktrace 2>&1 | tee ../build.log
-          else gradle assembleDebug --stacktrace 2>&1 | tee ../build.log; fi
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          gradle assembleDebug --stacktrace 2>&1 | tee ../build.log
           exit ${PIPESTATUS[0]}
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: apk
-          path: "**/build/outputs/apk/debug/*.apk"
-          if-no-files-found: warn
-
-      - name: Upload sources and logs (always)
+      - name: Upload sources and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: project-and-logs
+          name: java-project-and-logs
           path: |
-            ${{ steps.proj.outputs.dir }}
+            project
             build.log
             jadx.log
           if-no-files-found: ignore
-
-      - name: Fail if build failed
-        if: steps.build.outcome == 'failure'
-        run: |
-          echo "Build failed. Download 'project-and-logs' and send build.log."
-          exit 1
