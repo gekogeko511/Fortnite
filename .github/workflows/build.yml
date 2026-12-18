@@ -1,78 +1,47 @@
-name: Package IGlassControl
+name: Build
 
 on:
   workflow_dispatch:
-    inputs:
-      create_release:
-        description: "Publish a GitHub Release with the zip"
-        type: boolean
-        default: true 
   push:
-    tags:
-      - "v*"
+    branches: [main, master]
 
 permissions:
   contents: write
 
-env:
-  DIR: IGlassControl-OneUI9-3.0-build94
-  APK: IGlassControl-OneUI9-build94.apk
-  DEFAULT_TAG: v3.0-build94
-
 jobs:
-  package:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Verify files and checksum
+      - name: Unzip
         run: |
           set -euo pipefail
-          test -d "$DIR"
-          test -f "$DIR/$APK"
-          cd "$DIR"
+          ZIP=$(ls *.zip | head -n 1)
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          mkdir -p out
+          unzip -q "$ZIP" -d out
+          find out -type f
+
+      - name: Verify checksum
+        run: |
+          set -euo pipefail
+          SUM=$(find out -name SHA256SUMS.txt | head -n 1)
+          cd "$(dirname "$SUM")"
           sha256sum -c SHA256SUMS.txt
 
-      - name: Create zip (files unchanged)
-        run: |
-          set -euo pipefail
-          mkdir -p dist verify
-          zip -r -X "dist/$DIR.zip" "$DIR"
-          unzip -tq "dist/$DIR.zip"
-          unzip -q "dist/$DIR.zip" -d verify
-          cmp "$DIR/$APK" "verify/$DIR/$APK"
-          (cd dist && sha256sum "$DIR.zip" > "$DIR.zip.sha256")
-          ls -l dist
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.DIR }}
-          path: |
-            dist/${{ env.DIR }}.zip
-            dist/${{ env.DIR }}.zip.sha256
-          compression-level: 0
+          name: IGlassControl
+          path: out
           if-no-files-found: error
 
-      - name: Publish release
-        if: github.event_name == 'push' || inputs.create_release
+      - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="${DEFAULT_TAG}"
-          fi
-          FILES=("dist/${DIR}.zip" "dist/${DIR}.zip.sha256" "${DIR}/${APK}")
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${FILES[@]}" --clobber
-          else
-            gh release create "$TAG" "${FILES[@]}" \
-              --target "$GITHUB_SHA" \
-              --title "IGlassControl One UI 9 - $TAG" \
-              --notes-file "${DIR}/CHANGELOG.md"
-          fi
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          APK=$(find out -name '*.apk' | head -n 1)
+          gh release create "$TAG" "$ZIP" "$APK" \
+            --target "$GITHUB_SHA" --title "IGlassControl $TAG" --notes "Packaged as is."
