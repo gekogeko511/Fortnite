@@ -1,7 +1,4 @@
-name: Build
-
-# Put the .zip (containing the APK) in the repo root, as-is.
-# Put this file at .github/workflows/build.yml
+name: Build Control Center APK
 
 on:
   workflow_dispatch:
@@ -9,11 +6,7 @@ on:
     branches: [ main, master ]
 
 jobs:
-  # ---------------------------------------------------------------
-  # Job 1: lossless rebuild (apktool/smali). Behavior identical to the
-  # original APK. This is the job that is expected to always succeed.
-  # ---------------------------------------------------------------
-  rebuild:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,209 +16,59 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Find the APK inside the zip
+      - name: Download Apktool 2.9.3
         run: |
-          ZIP=""
-          for z in *.zip; do
-            if unzip -l "$z" | grep -qi '\.apk$'; then ZIP="$z"; fi
-          done
-          echo "Using zip: $ZIP"
-          [ -n "$ZIP" ] || { echo "No zip with an APK found in repo root"; exit 1; }
-          mkdir -p work && unzip -q -o "$ZIP" -d work
-          APK=$(find work -iname "*.apk" | head -n1)
-          echo "APK=$APK" >> $GITHUB_ENV
-          echo "APK: $APK"
+          curl -fL -o apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
+          java -jar apktool.jar --version
 
-      - name: Install apktool
-        run: curl -L -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
-
-      - name: Decode and rebuild
+      - name: Rebuild with Apktool (smali assembly + resources)
         run: |
-          set +e
-          build() {
-            java -jar apktool.jar d -f $1 -o smali_src "$APK" && \
-            java -jar apktool.jar b smali_src -o rebuilt-unsigned.apk
-          }
-          build "" || { echo "--- retry with raw resources (-r) ---"; rm -rf smali_src; build "-r"; } || exit 1
-          ls -la rebuilt-unsigned.apk
+          set -o pipefail
+          mkdir -p dist
+          rm -rf build
+          java -jar apktool.jar b -f . -o dist/ControlCenter-unsigned.apk 2>&1 | tee dist/build.log
+          if grep -qiE "error|exception|could not" dist/build.log; then
+            echo "::error::Apktool reported errors - see build.log"; exit 1
+          fi
 
-      - name: Align and sign (debug key)
+      - name: Locate Android build-tools
         run: |
-          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -n1)
-          keytool -genkeypair -keystore debug.jks -alias debug -storepass android -keypass android \
-            -dname "CN=Debug" -keyalg RSA -keysize 2048 -validity 10000
-          $BT/zipalign -f 4 rebuilt-unsigned.apk aligned.apk
-          $BT/apksigner sign --ks debug.jks --ks-pass pass:android --out ControlCenter-rebuilt.apk aligned.apk
-          $BT/apksigner verify ControlCenter-rebuilt.apk && echo "signature OK"
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          echo "BT=$BT" >> $GITHUB_ENV
+
+      - name: Align
+        run: $BT/zipalign -f -p 4 dist/ControlCenter-unsigned.apk dist/ControlCenter-aligned.apk
+
+      - name: Sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+            $BT/apksigner sign --ks release.jks --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass pass:"$KEYSTORE_PASSWORD" --out dist/ControlCenter.apk dist/ControlCenter-aligned.apk
+          else
+            echo "::warning::No signing secrets set - signing with a NEW throwaway key. This APK cannot update over the original (different signature)."
+            keytool -genkeypair -keystore debug.jks -storepass android -keypass android \
+              -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ControlCenter Dev"
+            $BT/apksigner sign --ks debug.jks --ks-pass pass:android --key-pass pass:android \
+              --out dist/ControlCenter.apk dist/ControlCenter-aligned.apk
+          fi
+          $BT/apksigner verify --verbose dist/ControlCenter.apk
+
+      - name: Verify package identity
+        run: |
+          $BT/aapt2 dump badging dist/ControlCenter.apk | tee dist/badging.txt | head -5
+          grep -q "package: name='dev.flexy.controlcenter'" dist/badging.txt
+          unzip -l dist/ControlCenter.apk | grep -E "classes.dex|xposed_init"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rebuilt-apk
-          path: ControlCenter-rebuilt.apk
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: smali-source
-          path: smali_src
-
-  # ---------------------------------------------------------------
-  # Job 2: best-effort Java source (JADX). May fail to compile; it never
-  # fails the workflow. Use the logs to fix it step by step.
-  # ---------------------------------------------------------------
-  java-source:
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Find the APK inside the zip
-        run: |
-          ZIP=""
-          for z in *.zip; do
-            if unzip -l "$z" | grep -qi '\.apk$'; then ZIP="$z"; fi
-          done
-          mkdir -p work && unzip -q -o "$ZIP" -d work
-          echo "APK=$(find work -iname '*.apk' | head -n1)" >> $GITHUB_ENV
-
-      - name: Decompile (JADX)
-        run: |
-          curl -L -o jadx.zip https://github.com/skylot/jadx/releases/download/v1.5.0/jadx-1.5.0.zip
-          unzip -q jadx.zip -d jadx
-          mkdir -p project
-          ./jadx/bin/jadx -e -d project --show-bad-code \
-            --no-inline-anonymous --no-inline-methods --no-replace-consts \
-            "$APK" > jadx.log 2>&1 || true
-          tail -n 5 jadx.log
-
-      - name: Patch JADX leftovers
-        run: |
-          python3 - <<'PY'
-          import re, glob
-          f = glob.glob('project/**/FocusRoutines.java', recursive=True)[0]
-          s = open(f, encoding='utf-8').read()
-
-          KEYWORDS = """private static void keyWords(CharSequence charSequence, ArrayList<String> arrayList) {
-                  int length = charSequence.length();
-                  int prev = 0;
-                  int start = 0;
-                  for (int i2 = 0; i2 < length; i2++) {
-                      char charAt = charSequence.charAt(i2);
-                      int kind;
-                      if (Character.isLetter(charAt)) {
-                          kind = 1;
-                      } else {
-                          kind = Character.isDigit(charAt) ? 2 : 0;
-                      }
-                      boolean camel = kind == 1 && prev != 0 && Character.isUpperCase(charAt) && Character.isLowerCase(charSequence.charAt(i2 - 1));
-                      if (kind != prev || camel) {
-                          if (prev != 0 && i2 > start) {
-                              arrayList.add(charSequence.subSequence(start, i2).toString().toLowerCase(Locale.ROOT));
-                          }
-                          prev = kind;
-                          start = i2;
-                      }
-                  }
-                  if (prev != 0 && length > start) {
-                      arrayList.add(charSequence.subSequence(start, length).toString().toLowerCase(Locale.ROOT));
-                  }
-              }"""
-
-          sig = 'private static void keyWords(CharSequence charSequence, ArrayList<String> arrayList) {'
-          i = s.index(sig)
-          depth = 0
-          j = s.index('{', i)
-          while True:
-              c = s[j]
-              if c == '{': depth += 1
-              elif c == '}':
-                  depth -= 1
-                  if depth == 0: break
-              j += 1
-          s = s[:i] + KEYWORDS + s[j+1:]
-
-          s = s.replace('?? adapter = adapterView.getAdapter();', 'android.widget.Adapter adapter = adapterView.getAdapter();')
-          s = s.replace('if (adapter != 0) {', 'if (adapter != null) {')
-          open(f, 'w', encoding='utf-8').write(s)
-          print('patched', f)
-          PY
-          echo "Remaining '?? ' leftovers:"
-          grep -rn --include=*.java -E '^\s*\?\? ' project/app/src || echo none
-
-      - name: Gradle files
-        run: |
-          cd project
-          sed -i -E '0,/<manifest/ s/ package="[^"]*"//' app/src/main/AndroidManifest.xml || true
-          cat > settings.gradle <<'EOF'
-          pluginManagement {
-              repositories { google(); mavenCentral(); gradlePluginPortal() }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
-              repositories {
-                  google()
-                  mavenCentral()
-                  maven { url 'https://api.xposed.info/' }
-              }
-          }
-          rootProject.name = 'ControlCenter'
-          include ':app'
-          EOF
-          cat > build.gradle <<'EOF'
-          plugins {
-              id 'com.android.application' version '8.5.2' apply false
-          }
-          EOF
-          cat > gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
-          android.useAndroidX=false
-          android.nonTransitiveRClass=false
-          EOF
-          cat > app/build.gradle <<'EOF'
-          plugins { id 'com.android.application' }
-          android {
-              namespace 'dev.flexy.controlcenter'
-              compileSdk 34
-              defaultConfig {
-                  applicationId 'dev.flexy.controlcenter'
-                  minSdk 26
-                  targetSdk 34
-                  versionCode 331
-                  versionName '3.31'
-              }
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_17
-                  targetCompatibility JavaVersion.VERSION_17
-              }
-              lint { abortOnError false; checkReleaseBuilds false }
-          }
-          dependencies {
-              compileOnly 'de.robv.android.xposed:api:82'
-          }
-          EOF
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Build
-        working-directory: project
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          gradle assembleDebug --stacktrace 2>&1 | tee ../build.log
-          exit ${PIPESTATUS[0]}
-
-      - name: Upload sources and logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: java-project-and-logs
+          name: ControlCenter-apk
           path: |
-            project
-            build.log
-            jadx.log
-          if-no-files-found: ignore
+            dist/ControlCenter.apk
+            dist/build.log
+            dist/badging.txt
