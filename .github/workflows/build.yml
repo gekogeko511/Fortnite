@@ -1,12 +1,12 @@
 name: Build
 
+# Put the .zip file itself in the repo root (do not extract it).
+# Put this file at .github/workflows/build.yml
+
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
-
-permissions:
-  contents: write
+    branches: [ main, master ]
 
 jobs:
   build:
@@ -14,34 +14,147 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unzip
-        run: |
-          set -euo pipefail
-          ZIP=$(ls *.zip | head -n 1)
-          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
-          mkdir -p out
-          unzip -q "$ZIP" -d out
-          find out -type f
-
-      - name: Verify checksum
-        run: |
-          set -euo pipefail
-          SUM=$(find out -name SHA256SUMS.txt | head -n 1)
-          cd "$(dirname "$SUM")"
-          sha256sum -c SHA256SUMS.txt
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/setup-java@v4
         with:
-          name: IGlassControl
-          path: out
-          if-no-files-found: error
+          distribution: temurin
+          java-version: '17'
 
-      - name: Release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Unzip the uploaded zip
         run: |
-          set -euo pipefail
-          TAG="build-${GITHUB_RUN_NUMBER}"
-          APK=$(find out -name '*.apk' | head -n 1)
-          gh release create "$TAG" "$ZIP" "$APK" \
-            --target "$GITHUB_SHA" --title "IGlassControl $TAG" --notes "Packaged as is."
+          ZIP=$(ls -1 *.zip | head -n1)
+          echo "Using: $ZIP"
+          mkdir -p work && unzip -q -o "$ZIP" -d work
+          find work -maxdepth 3 | head -50
+
+      - name: Locate project or APK
+        id: find
+        run: |
+          GRADLE=$(find work -name settings.gradle -o -name settings.gradle.kts | head -n1)
+          if [ -n "$GRADLE" ]; then
+            echo "mode=project" >> $GITHUB_OUTPUT
+            echo "dir=$(dirname "$GRADLE")" >> $GITHUB_OUTPUT
+          else
+            APK=$(find work -name "*.apk" | head -n1)
+            echo "mode=apk" >> $GITHUB_OUTPUT
+            echo "apk=$APK" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Decompile APK to project (JADX)
+        if: steps.find.outputs.mode == 'apk'
+        run: |
+          curl -L -o jadx.zip https://github.com/skylot/jadx/releases/download/v1.5.0/jadx-1.5.0.zip
+          unzip -q jadx.zip -d jadx
+          mkdir -p project
+          ./jadx/bin/jadx -e -d project --show-bad-code "${{ steps.find.outputs.apk }}" > jadx.log 2>&1 || true
+          tail -n 20 jadx.log
+          find project -maxdepth 3 | head -40
+
+      - name: Write known-good Gradle files (APK mode)
+        if: steps.find.outputs.mode == 'apk'
+        run: |
+          cd project
+          APP=app
+          [ -d "$APP/src/main" ] || { echo "Unexpected layout:"; find . -maxdepth 4; exit 1; }
+          sed -i -E '0,/<manifest/ s/ package="[^"]*"//' $APP/src/main/AndroidManifest.xml || true
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url 'https://api.xposed.info/' }
+              }
+          }
+          rootProject.name = 'ControlCenter'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=false
+          android.enableJetifier=false
+          EOF
+
+          cat > $APP/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'dev.flexy.controlcenter'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'dev.flexy.controlcenter'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 331
+                  versionName '3.31'
+              }
+              buildTypes { release { minifyEnabled false } }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              lint { abortOnError false; checkReleaseBuilds false }
+          }
+          dependencies {
+              compileOnly 'de.robv.android.xposed:api:82'
+          }
+          EOF
+
+      - name: Set project dir
+        id: proj
+        run: |
+          if [ "${{ steps.find.outputs.mode }}" = "project" ]; then
+            echo "dir=${{ steps.find.outputs.dir }}" >> $GITHUB_OUTPUT
+          else
+            echo "dir=project" >> $GITHUB_OUTPUT
+          fi
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build debug APK
+        id: build
+        continue-on-error: true
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          if [ -x ./gradlew ]; then ./gradlew assembleDebug --stacktrace 2>&1 | tee ../build.log
+          else gradle assembleDebug --stacktrace 2>&1 | tee ../build.log; fi
+          exit ${PIPESTATUS[0]}
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: "**/build/outputs/apk/debug/*.apk"
+          if-no-files-found: warn
+
+      - name: Upload sources and logs (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-and-logs
+          path: |
+            ${{ steps.proj.outputs.dir }}
+            build.log
+            jadx.log
+          if-no-files-found: ignore
+
+      - name: Fail if build failed
+        if: steps.build.outcome == 'failure'
+        run: |
+          echo "Build failed. Download 'project-and-logs' and send build.log."
+          exit 1
