@@ -301,20 +301,11 @@ jobs:
 
           echo "APK checks passed."
 
-      - name: Upload build artifacts
-        if: always()
+      - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: ControlCenter-apk
-          path: |
-            dist/ControlCenter.apk
-            dist/ControlCenter-unsigned.apk
-            dist/build.log
-            dist/build-attempt1.log
-            dist/badging.txt
-            dist/manifest-tree.txt
-            dist/javac-stubs.log
-            dist/javac-app.log
-            dist/d8.log
-          if-no-files-found: warn
+          path: dist/ControlCenter.apk
+          if-no-files-found: error
           retention-days: 30
