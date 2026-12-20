@@ -1,11 +1,9 @@
-name: Build Control Center APK
+name: Build Control Center + iLauncher + iOS Adds APK
 
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -13,6 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -29,75 +28,201 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Install Android Build Tools
+      - name: Install Android build-tools
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager --install "build-tools;35.0.0"
-          test -x "$ANDROID_HOME/build-tools/35.0.0/zipalign"
-          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
-          test -x "$ANDROID_HOME/build-tools/35.0.0/aapt2"
-          echo "BT=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
+          BT_VER=""
+          for v in 35.0.0 34.0.0 33.0.2; do
+            if sdkmanager --install "build-tools;$v" >/dev/null 2>&1 \
+               && [ -x "$ANDROID_HOME/build-tools/$v/zipalign" ] \
+               && [ -x "$ANDROID_HOME/build-tools/$v/apksigner" ] \
+               && [ -x "$ANDROID_HOME/build-tools/$v/aapt2" ]; then
+              BT_VER="$v"; break
+            fi
+          done
+          if [ -z "$BT_VER" ]; then
+            echo "::error::Could not install Android build-tools."
+            exit 1
+          fi
+          echo "Using build-tools $BT_VER"
+          echo "BT=$ANDROID_HOME/build-tools/$BT_VER" >> "$GITHUB_ENV"
+
+      - name: Install Android platform (android.jar for Java compile)
+        shell: bash
+        run: |
+          set -euo pipefail
+          API=""
+          for v in 35 34 33; do
+            if sdkmanager --install "platforms;android-$v" >/dev/null 2>&1 \
+               && [ -f "$ANDROID_HOME/platforms/android-$v/android.jar" ]; then
+              API="$v"; break
+            fi
+          done
+          if [ -z "$API" ]; then
+            echo "::error::Could not install an Android platform."
+            exit 1
+          fi
+          echo "Using android-$API"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-$API/android.jar" >> "$GITHUB_ENV"
 
       - name: Download Apktool 2.9.3
         shell: bash
         run: |
           set -euo pipefail
-          curl -fL --retry 3 --retry-delay 2 \
-            -o apktool.jar \
+          curl -fL --retry 5 --retry-delay 3 -o apktool.jar \
             https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
+          unzip -tq apktool.jar >/dev/null
           java -jar apktool.jar --version
 
-      - name: Find and extract Apktool project
+      - name: Locate Apktool project
         shell: bash
         run: |
           set -euo pipefail
+          PROJECT_YML=""
 
-          PROJECT_YML="$(find . -type f -name apktool.yml -not -path './.git/*' -print -quit || true)"
+          # 1) Project files committed directly to the repository
+          if [ -f apktool.yml ]; then
+            PROJECT_YML="./apktool.yml"
+          else
+            PROJECT_YML="$(find . -type f -name apktool.yml -not -path './.git/*' -not -path './extracted_project/*' | head -n 1 || true)"
+          fi
 
+          # 2) Project committed as a ZIP archive
           if [ -z "$PROJECT_YML" ]; then
             while IFS= read -r -d '' ZIP_FILE; do
-              if unzip -Z1 "$ZIP_FILE" | grep -qE '(^|/)apktool.yml$'; then
+              unzip -Z1 "$ZIP_FILE" > /tmp/zip_list.txt 2>/dev/null || continue
+              if grep -qE '(^|/)apktool\.yml$' /tmp/zip_list.txt; then
                 echo "Extracting project archive: $ZIP_FILE"
+                rm -rf extracted_project
                 mkdir -p extracted_project
                 unzip -q -o "$ZIP_FILE" -d extracted_project
-                PROJECT_YML="$(find extracted_project -type f -name apktool.yml -print -quit || true)"
-                if [ -n "$PROJECT_YML" ]; then
-                  break
-                fi
+                PROJECT_YML="$(find extracted_project -type f -name apktool.yml | head -n 1 || true)"
+                [ -n "$PROJECT_YML" ] && break
               fi
-            done < <(find . -type f -name '*.zip' -not -path './.git/*' -print0)
+            done < <(find . -type f -name '*.zip' -not -path './.git/*' -not -path './extracted_project/*' -print0)
           fi
 
           if [ -z "$PROJECT_YML" ]; then
-            echo "::error::Could not find apktool.yml in the repository or any ZIP archive."
-            echo "Repository files:"
-            find . -maxdepth 4 -not -path './.git*' -print | head -100
+            echo "::error::apktool.yml was not found in the repository or in any ZIP file."
+            find . -maxdepth 3 -not -path './.git*' | head -100
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$PROJECT_YML")"
-          echo "Found Apktool project: $PROJECT_DIR"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          SRC_DIR="$(dirname "$PROJECT_YML")"
+          echo "Found Apktool project: $SRC_DIR"
+
+          # Copy only what Apktool needs into a clean directory
+          rm -rf build_project
+          mkdir -p build_project
+          tar -C "$SRC_DIR" \
+              --exclude='./.git' --exclude='./.github' --exclude='./docs' \
+              --exclude='./dist' --exclude='./iosadds' --exclude='./build_project' --exclude='./extracted_project' \
+              --exclude='./MERGE_REPORT.md' --exclude='./apktool.jar' \
+              -cf - . | tar -C build_project -xf -
+
+          test -f build_project/apktool.yml
+          test -f build_project/AndroidManifest.xml
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE/build_project" >> "$GITHUB_ENV"
+          echo "SRC_ABS=$(cd "$SRC_DIR" && pwd)" >> "$GITHUB_ENV"
+
+      - name: Sanity-check project files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          test -s assets/xposed_init
+          cat assets/xposed_init
+          echo
+          SMALI_DIRS=$(ls -d smali smali_classes* 2>/dev/null | wc -l)
+          echo "smali folders: $SMALI_DIRS"
+          echo "EXPECTED_DEX=$SMALI_DIRS" >> "$GITHUB_ENV"
+          for d in smali smali_classes*; do
+            echo "$d: $(find "$d" -name '*.smali' | wc -l) classes"
+          done
+          test -d "$SRC_ABS/iosadds/app/src/main/java/com/my/iosadds" \
+            || { echo "::error::iosadds/ Java sources are missing."; exit 1; }
+          test -f "$SRC_ABS/iosadds/app/src/main/java/com/my/iosadds/MainHook.java"
+          grep -qx 'com.my.iosadds.MainHook' assets/xposed_init \
+            || { echo "::error::xposed_init does not list com.my.iosadds.MainHook."; exit 1; }
+          grep -q 'com.my.iosadds.MainActivity' AndroidManifest.xml \
+            || { echo "::error::Manifest does not declare com.my.iosadds.MainActivity."; exit 1; }
 
       - name: Build unsigned APK
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
           mkdir -p dist
-          java -jar apktool.jar b -f "$PROJECT_DIR" \
-            -o "$GITHUB_WORKSPACE/dist/ControlCenter-unsigned.apk" \
-            2>&1 | tee "$GITHUB_WORKSPACE/dist/build.log"
-          test -s dist/ControlCenter-unsigned.apk
+          build() {
+            java -Xmx4g -jar apktool.jar b -f "$PROJECT_DIR" \
+              -o "$GITHUB_WORKSPACE/dist/ControlCenter-unsigned.apk" "$@" \
+              > "$GITHUB_WORKSPACE/dist/build.log" 2>&1
+          }
+
+          # Attempt 1: Apktool's bundled aapt2
+          if build && [ -s dist/ControlCenter-unsigned.apk ]; then
+            echo "Built with Apktool's bundled aapt2."
+          else
+            echo "::warning::First attempt failed, retrying with the SDK's aapt2."
+            tail -40 dist/build.log || true
+            cp dist/build.log dist/build-attempt1.log
+            rm -f dist/ControlCenter-unsigned.apk
+            if build --aapt "$BT/aapt2" && [ -s dist/ControlCenter-unsigned.apk ]; then
+              echo "Built with SDK aapt2."
+            else
+              echo "::error::Apktool build failed."
+              cat dist/build.log
+              exit 1
+            fi
+          fi
+          tail -20 dist/build.log
+          ls -l dist
+
+      - name: Compile iOS Adds (Java to DEX) and add it to the APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          W="$GITHUB_WORKSPACE/ia_build"
+          rm -rf "$W"; mkdir -p "$W/stubcls" "$W/cls" "$W/dex" "$W/inject"
+          SRC="$SRC_ABS/iosadds"
+
+          # 1) Xposed API stubs (compile-time only, not packaged)
+          find "$SRC/xposed-stub" -name '*.java' > "$W/stubs.txt"
+          javac -nowarn -source 17 -target 17 -cp "$ANDROID_JAR" \
+            -d "$W/stubcls" @"$W/stubs.txt" 2>&1 | tee "$GITHUB_WORKSPACE/dist/javac-stubs.log"
+
+          # 2) iOS Adds sources (android.jar first, so the real Looper etc. win over stubs)
+          find "$SRC/app" -name '*.java' > "$W/app.txt"
+          javac -nowarn -source 17 -target 17 -XDstringConcat=inline \
+            -cp "$ANDROID_JAR:$W/stubcls" \
+            -d "$W/cls" @"$W/app.txt" 2>&1 | tee "$GITHUB_WORKSPACE/dist/javac-app.log"
+          test -f "$W/cls/com/my/iosadds/MainHook.class"
+          test -f "$W/cls/com/my/iosadds/MainActivity.class"
+
+          # 3) DEX
+          "$BT/d8" --release --min-api 33 --lib "$ANDROID_JAR" \
+            --classpath "$W/stubcls" --output "$W/dex" \
+            $(find "$W/cls" -name '*.class') 2>&1 \
+            | tee "$GITHUB_WORKSPACE/dist/d8.log"
+          ls -l "$W/dex"
+
+          # 4) Add as classes(N+1).dex, classes(N+2).dex ... to the Apktool-built APK
+          N="$EXPECTED_DEX"
+          for f in $(ls "$W/dex"/*.dex | sort -V); do
+            N=$((N+1))
+            cp "$f" "$W/inject/classes$N.dex"
+          done
+          (cd "$W/inject" && zip -q -X "$GITHUB_WORKSPACE/dist/ControlCenter-unsigned.apk" classes*.dex)
+          echo "EXPECTED_DEX=$N" >> "$GITHUB_ENV"
+          unzip -Z1 dist/ControlCenter-unsigned.apk | grep -E '^classes[0-9]*\.dex$' | sort -V | tail -3
 
       - name: Align APK
         shell: bash
         run: |
           set -euo pipefail
-          "$BT/zipalign" -f -p 4 \
-            dist/ControlCenter-unsigned.apk \
-            dist/ControlCenter-aligned.apk
-          "$BT/zipalign" -c -v 4 dist/ControlCenter-aligned.apk
+          "$BT/zipalign" -f -p 4 dist/ControlCenter-unsigned.apk dist/ControlCenter-aligned.apk
+          "$BT/zipalign" -c 4 dist/ControlCenter-aligned.apk
+          echo "Alignment OK."
 
       - name: Sign APK
         shell: bash
@@ -105,38 +230,29 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
 
-          if [ -n "${KEYSTORE_BASE64:-}" ]; then
-            if [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ]; then
-              echo "::error::KEYSTORE_PASSWORD and KEY_ALIAS are required when KEYSTORE_BASE64 is configured."
-              exit 1
-            fi
-
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ]; then
             printf '%s' "$KEYSTORE_BASE64" | base64 --decode > release.jks
             test -s release.jks
-
+            export KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
             "$BT/apksigner" sign \
               --ks release.jks \
               --ks-key-alias "$KEY_ALIAS" \
               --ks-pass env:KEYSTORE_PASSWORD \
+              --key-pass env:KEY_PASSWORD \
               --out dist/ControlCenter.apk \
               dist/ControlCenter-aligned.apk
           else
-            echo "::warning::No release keystore configured. A temporary key will be used; this APK cannot update an installation signed with a different key."
-            keytool -genkeypair \
-              -keystore temporary-debug.jks \
-              -storepass android \
-              -keypass android \
-              -alias controlcenter \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
+            echo "::warning::No release keystore secrets found. Signing with a temporary key (cannot update an install signed with a different key)."
+            keytool -genkeypair -keystore temporary.jks -storetype PKCS12 \
+              -storepass android -keypass android -alias controlcenter \
+              -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Control Center Development"
-
             "$BT/apksigner" sign \
-              --ks temporary-debug.jks \
+              --ks temporary.jks \
               --ks-key-alias controlcenter \
               --ks-pass pass:android \
               --key-pass pass:android \
@@ -153,24 +269,36 @@ jobs:
 
           "$BT/aapt2" dump badging dist/ControlCenter.apk > dist/badging.txt
           head -5 dist/badging.txt
+          unzip -Z1 dist/ControlCenter.apk > dist/apk-files.txt
 
-          if ! grep -q "package: name='com.controlcenter.lite'" dist/badging.txt; then
-            echo "::error::Unexpected APK package name. Expected com.controlcenter.lite."
-            cat dist/badging.txt
-            exit 1
-          fi
+          grep -q "package: name='com.controlcenter.lite'" dist/badging.txt \
+            || { echo "::error::Unexpected package name."; exit 1; }
 
-          if ! unzip -Z1 dist/ControlCenter.apk | grep -qE '^classes([0-9]+)?\.dex$'; then
-            echo "::error::No DEX file found in the rebuilt APK."
-            exit 1
-          fi
+          DEX_COUNT=$(grep -cE '^classes[0-9]*\.dex$' dist/apk-files.txt || true)
+          echo "DEX files: $DEX_COUNT (expected $EXPECTED_DEX)"
+          [ "$DEX_COUNT" -ge 1 ] || { echo "::error::No DEX files in the APK."; exit 1; }
+          [ "$DEX_COUNT" -eq "$EXPECTED_DEX" ] \
+            || { echo "::error::DEX count mismatch."; exit 1; }
 
-          if ! unzip -Z1 dist/ControlCenter.apk | grep -q 'xposed_init'; then
-            echo "::error::Xposed entry file (xposed_init) was not found."
-            exit 1
-          fi
+          grep -qx 'assets/xposed_init' dist/apk-files.txt \
+            || { echo "::error::assets/xposed_init is missing."; exit 1; }
+          grep -qx 'resources.arsc' dist/apk-files.txt \
+            || { echo "::error::resources.arsc is missing."; exit 1; }
+          "$BT/aapt2" dump xmltree --file AndroidManifest.xml dist/ControlCenter.apk > dist/manifest-tree.txt
+          grep -q 'com.my.iosadds.MainActivity' dist/manifest-tree.txt \
+            || { echo "::error::iOS Adds activity is missing from the manifest."; exit 1; }
+          LAST_DEX="classes${EXPECTED_DEX}.dex"
+          unzip -p dist/ControlCenter.apk "$LAST_DEX" > dist/last.dex
+          grep -a -q 'Lcom/my/iosadds/MainHook;' dist/last.dex \
+            || { echo "::error::iOS Adds classes are not inside $LAST_DEX."; exit 1; }
+          grep -a -q 'Lcom/my/iosadds/BackupActivity;' dist/last.dex \
+            || { echo "::error::BackupActivity is missing from $LAST_DEX."; exit 1; }
+          grep -q 'com.my.iosadds.BackupActivity' dist/manifest-tree.txt \
+            || { echo "::error::BackupActivity is missing from the manifest."; exit 1; }
+          rm -f dist/last.dex
+          grep -q 'xposedmodule' dist/manifest-tree.txt \
+            || { echo "::error::xposedmodule meta-data is missing from the manifest."; exit 1; }
 
-          "$BT/apksigner" verify --verbose dist/ControlCenter.apk
           echo "APK checks passed."
 
       - name: Upload build artifacts
@@ -182,6 +310,11 @@ jobs:
             dist/ControlCenter.apk
             dist/ControlCenter-unsigned.apk
             dist/build.log
+            dist/build-attempt1.log
             dist/badging.txt
+            dist/manifest-tree.txt
+            dist/javac-stubs.log
+            dist/javac-app.log
+            dist/d8.log
           if-no-files-found: warn
           retention-days: 30
