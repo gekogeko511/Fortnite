@@ -43,14 +43,16 @@ jobs:
               break
             fi
           done
+
           if [ -z "$BT_VER" ]; then
-            echo "::error::Could not install a complete Android build-tools package (zipalign, apksigner, aapt2, d8)."
+            echo "::error::Could not install Android build-tools."
             exit 1
           fi
+
           echo "Using build-tools $BT_VER"
           echo "BT=$ANDROID_HOME/build-tools/$BT_VER" >> "$GITHUB_ENV"
 
-      - name: Install Android platform (android.jar for Java compile)
+      - name: Install Android platform
         shell: bash
         run: |
           set -euo pipefail
@@ -62,10 +64,12 @@ jobs:
               break
             fi
           done
+
           if [ -z "$API" ]; then
-            echo "::error::Could not install an Android platform with android.jar."
+            echo "::error::Could not install Android platform."
             exit 1
           fi
+
           echo "Using android-$API"
           echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-$API/android.jar" >> "$GITHUB_ENV"
 
@@ -76,11 +80,12 @@ jobs:
           curl -fL --retry 5 --retry-delay 3 \
             -o "$GITHUB_WORKSPACE/apktool.jar" \
             https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
-          unzip -tq "$GITHUB_WORKSPACE/apktool.jar" >/dev/null
+
           APKTOOL_VERSION="$(java -jar "$GITHUB_WORKSPACE/apktool.jar" --version | tail -n 1 | tr -d '\r')"
           echo "Apktool version: $APKTOOL_VERSION"
+
           if [ "$APKTOOL_VERSION" != "2.9.3" ]; then
-            echo "::error::Expected Apktool 2.9.3, got '$APKTOOL_VERSION'."
+            echo "::error::Expected Apktool 2.9.3."
             exit 1
           fi
 
@@ -93,32 +98,37 @@ jobs:
           find_valid_project() {
             local search_root="$1"
             local yml candidate
+
             while IFS= read -r -d '' yml; do
               candidate="$(dirname "$yml")"
+
               if [ -f "$candidate/AndroidManifest.xml" ] \
                  && [ -s "$candidate/assets/xposed_init" ] \
                  && [ -f "$candidate/iosadds/app/src/main/java/com/my/iosadds/MainHook.java" ]; then
                 printf '%s\n' "$candidate"
                 return 0
               fi
-            done < <(find "$search_root" -type f -name apktool.yml \
-              -not -path '*/.git/*' \
-              -not -path '*/build_project/*' \
-              -not -path '*/dist/*' \
-              -print0)
+            done < <(
+              find "$search_root" -type f -name apktool.yml \
+                -not -path '*/.git/*' \
+                -not -path '*/build_project/*' \
+                -not -path '*/dist/*' \
+                -print0
+            )
+
             return 1
           }
 
           PROJECT_ROOT="$(find_valid_project "$GITHUB_WORKSPACE" || true)"
 
-          # If the repository contains only the project ZIP, extract a ZIP
-          # that contains the complete Apktool + iOS Adds source tree.
           if [ -z "$PROJECT_ROOT" ]; then
             while IFS= read -r -d '' ZIP_FILE; do
               ZIP_LIST="$RUNNER_TEMP/project-zip-list.txt"
+
               if ! unzip -Z1 "$ZIP_FILE" > "$ZIP_LIST" 2>/dev/null; then
                 continue
               fi
+
               if ! grep -qE '(^|/)apktool\.yml$' "$ZIP_LIST" \
                  || ! grep -qE '(^|/)AndroidManifest\.xml$' "$ZIP_LIST" \
                  || ! grep -qE '(^|/)assets/xposed_init$' "$ZIP_LIST" \
@@ -126,32 +136,37 @@ jobs:
                 continue
               fi
 
-              echo "Extracting project archive: $ZIP_FILE"
+              echo "Extracting: $ZIP_FILE"
               rm -rf "$GITHUB_WORKSPACE/extracted_project"
               mkdir -p "$GITHUB_WORKSPACE/extracted_project"
               unzip -q -o "$ZIP_FILE" -d "$GITHUB_WORKSPACE/extracted_project"
+
               PROJECT_ROOT="$(find_valid_project "$GITHUB_WORKSPACE/extracted_project" || true)"
+
               if [ -n "$PROJECT_ROOT" ]; then
                 break
               fi
-            done < <(find "$GITHUB_WORKSPACE" -type f -name '*.zip' \
-              -not -path '*/.git/*' \
-              -not -path '*/build_project/*' \
-              -not -path '*/dist/*' \
-              -print0)
+            done < <(
+              find "$GITHUB_WORKSPACE" -type f -name '*.zip' \
+                -not -path '*/.git/*' \
+                -not -path '*/build_project/*' \
+                -not -path '*/dist/*' \
+                -print0
+            )
           fi
 
           if [ -z "$PROJECT_ROOT" ]; then
-            echo "::error::No complete Apktool project was found. Commit the extracted project or a ZIP containing apktool.yml, AndroidManifest.xml, assets/xposed_init and iosadds/app/.../MainHook.java."
+            echo "::error::No complete Apktool project found."
             find "$GITHUB_WORKSPACE" -maxdepth 4 -not -path '*/.git/*' | head -120
             exit 1
           fi
 
           PROJECT_ROOT="$(cd "$PROJECT_ROOT" && pwd)"
-          echo "Using project source: $PROJECT_ROOT"
+          echo "Using project: $PROJECT_ROOT"
 
           rm -rf "$GITHUB_WORKSPACE/build_project"
           mkdir -p "$GITHUB_WORKSPACE/build_project"
+
           tar -C "$PROJECT_ROOT" \
             --exclude='./.git' \
             --exclude='./.github' \
@@ -167,7 +182,6 @@ jobs:
 
           test -s "$GITHUB_WORKSPACE/build_project/apktool.yml"
           test -s "$GITHUB_WORKSPACE/build_project/AndroidManifest.xml"
-          test -s "$PROJECT_ROOT/iosadds/app/src/main/java/com/my/iosadds/MainHook.java"
 
           echo "PROJECT_DIR=$GITHUB_WORKSPACE/build_project" >> "$GITHUB_ENV"
           echo "SOURCE_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
@@ -179,45 +193,56 @@ jobs:
           cd "$PROJECT_DIR"
 
           test -s assets/xposed_init
-          grep -Fxq 'com.my.iosadds.MainHook' assets/xposed_init \
-            || { echo "::error::assets/xposed_init does not list com.my.iosadds.MainHook."; exit 1; }
-          test -f "$SOURCE_ROOT/iosadds/app/src/main/java/com/my/iosadds/MainActivity.java" \
-            || { echo "::error::iOS Adds MainActivity.java is missing."; exit 1; }
-          test -f "$SOURCE_ROOT/iosadds/app/src/main/java/com/my/iosadds/BackupActivity.java" \
-            || { echo "::error::iOS Adds BackupActivity.java is missing."; exit 1; }
-          grep -q 'com.my.iosadds.MainActivity' AndroidManifest.xml \
-            || { echo "::error::Manifest does not declare com.my.iosadds.MainActivity."; exit 1; }
-          grep -q 'com.my.iosadds.BackupActivity' AndroidManifest.xml \
-            || { echo "::error::Manifest does not declare com.my.iosadds.BackupActivity."; exit 1; }
+          grep -Fxq 'com.my.iosadds.MainHook' assets/xposed_init
+
+          test -f "$SOURCE_ROOT/iosadds/app/src/main/java/com/my/iosadds/MainActivity.java"
+          test -f "$SOURCE_ROOT/iosadds/app/src/main/java/com/my/iosadds/BackupActivity.java"
+
+          grep -q 'com.my.iosadds.MainActivity' AndroidManifest.xml
+          grep -q 'com.my.iosadds.BackupActivity' AndroidManifest.xml
+
+          CC_DEX="$PROJECT_DIR/modules/controlcenter-3.85/classes.dex"
+
+          if [ ! -s "$CC_DEX" ]; then
+            echo "::error::Control Center 3.85 classes.dex is missing."
+            exit 1
+          fi
+
+          echo "Control Center DEX found."
 
           mapfile -t SMALI_DIRS < <(
             find . -maxdepth 1 -type d -regextype posix-extended \
               -regex './smali(_classes[0-9]+)?$' -printf '%f\n' | sort -V
           )
+
           if [ "${#SMALI_DIRS[@]}" -eq 0 ] || [ "${SMALI_DIRS[0]}" != "smali" ]; then
-            echo "::error::The base smali directory is missing."
+            echo "::error::Base smali directory is missing."
             exit 1
           fi
 
           for ((i=1; i<${#SMALI_DIRS[@]}; i++)); do
             expected_dir="smali_classes$((i + 1))"
+
             if [ "${SMALI_DIRS[$i]}" != "$expected_dir" ]; then
-              echo "::error::Non-contiguous smali directory sequence: expected $expected_dir, found ${SMALI_DIRS[$i]}."
+              echo "::error::Non-contiguous smali directories."
               exit 1
             fi
           done
 
           for dir in "${SMALI_DIRS[@]}"; do
             count="$(find "$dir" -type f -name '*.smali' | wc -l | tr -d ' ')"
+
             if [ "$count" -eq 0 ]; then
               echo "::error::$dir contains no Smali files."
               exit 1
             fi
+
             echo "$dir: $count Smali files"
           done
 
           BASE_DEX_COUNT="${#SMALI_DIRS[@]}"
           echo "Base DEX count: $BASE_DEX_COUNT"
+
           echo "BASE_DEX_COUNT=$BASE_DEX_COUNT" >> "$GITHUB_ENV"
           echo "EXPECTED_DEX=$BASE_DEX_COUNT" >> "$GITHUB_ENV"
 
@@ -225,6 +250,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           mkdir -p "$GITHUB_WORKSPACE/dist"
           UNSIGNED_APK="$GITHUB_WORKSPACE/dist/iOS-Extra-unsigned.apk"
           BUILD_LOG="$GITHUB_WORKSPACE/dist/build.log"
@@ -234,19 +260,16 @@ jobs:
               -o "$UNSIGNED_APK" "$@" > "$BUILD_LOG" 2>&1
           }
 
-          # First use Apktool's bundled aapt2. If it is incompatible with the
-          # decoded resources, retry using the installed Android SDK aapt2.
           if build_apk && [ -s "$UNSIGNED_APK" ]; then
-            echo "Built with Apktool's bundled aapt2."
+            echo "Built with Apktool bundled aapt2."
           else
-            echo "::warning::Apktool's bundled aapt2 failed; retrying with the SDK aapt2."
+            echo "::warning::Retrying with Android SDK aapt2."
             tail -60 "$BUILD_LOG" || true
             cp "$BUILD_LOG" "$GITHUB_WORKSPACE/dist/build-attempt1.log"
             rm -f "$UNSIGNED_APK"
-            if build_apk --aapt "$BT/aapt2" && [ -s "$UNSIGNED_APK" ]; then
-              echo "Built with SDK aapt2."
-            else
-              echo "::error::Apktool could not build the decoded project."
+
+            if ! build_apk --aapt "$BT/aapt2" || [ ! -s "$UNSIGNED_APK" ]; then
+              echo "::error::Apktool build failed."
               cat "$BUILD_LOG"
               exit 1
             fi
@@ -255,55 +278,55 @@ jobs:
           tail -30 "$BUILD_LOG"
           ls -lh "$UNSIGNED_APK"
 
-      - name: Compile iOS Adds Java sources and inject DEX
+      - name: Compile iOS Adds Java and inject Control Center DEX
         shell: bash
         run: |
           set -euo pipefail
+
           W="$GITHUB_WORKSPACE/ia_build"
           SRC="$SOURCE_ROOT/iosadds"
+          CC_DEX="$PROJECT_DIR/modules/controlcenter-3.85/classes.dex"
           UNSIGNED_APK="$GITHUB_WORKSPACE/dist/iOS-Extra-unsigned.apk"
+
           rm -rf "$W"
           mkdir -p "$W/stubcls" "$W/cls" "$W/dex" "$W/inject"
 
+          test -s "$CC_DEX"
           test -f "$ANDROID_JAR"
           test -x "$BT/d8"
 
-          # Compile-time Xposed/Android stubs only. They are not injected.
           mapfile -d '' -t STUB_SOURCES < <(
             find "$SRC/xposed-stub" -type f -name '*.java' -print0 | sort -z
           )
+
           if [ "${#STUB_SOURCES[@]}" -eq 0 ]; then
-            echo "::error::No Xposed stub Java sources were found."
+            echo "::error::No Xposed stub sources found."
             exit 1
           fi
-          javac -encoding UTF-8 -nowarn -source 17 -target 17 \
-            -cp "$ANDROID_JAR" -d "$W/stubcls" "${STUB_SOURCES[@]}" \
-            2>&1 | tee "$GITHUB_WORKSPACE/dist/javac-stubs.log"
 
-          # Compile app sources against the real Android API and the stubs.
+          javac -encoding UTF-8 -nowarn -source 17 -target 17 \
+            -cp "$ANDROID_JAR" -d "$W/stubcls" "${STUB_SOURCES[@]}"
+
           mapfile -d '' -t APP_SOURCES < <(
             find "$SRC/app" -type f -name '*.java' -print0 | sort -z
           )
+
           if [ "${#APP_SOURCES[@]}" -eq 0 ]; then
-            echo "::error::No iOS Adds Java application sources were found."
+            echo "::error::No iOS Adds Java sources found."
             exit 1
           fi
+
           javac -encoding UTF-8 -nowarn -source 17 -target 17 -XDstringConcat=inline \
-            -cp "$ANDROID_JAR:$W/stubcls" -d "$W/cls" "${APP_SOURCES[@]}" \
-            2>&1 | tee "$GITHUB_WORKSPACE/dist/javac-app.log"
+            -cp "$ANDROID_JAR:$W/stubcls" -d "$W/cls" "${APP_SOURCES[@]}"
 
           test -f "$W/cls/com/my/iosadds/MainHook.class"
           test -f "$W/cls/com/my/iosadds/MainActivity.class"
           test -f "$W/cls/com/my/iosadds/BackupActivity.class"
 
-          # Convert only app classes to DEX; the Xposed stubs stay compile-time-only.
           mapfile -d '' -t APP_CLASSES < <(
             find "$W/cls" -type f -name '*.class' -print0 | sort -z
           )
-          if [ "${#APP_CLASSES[@]}" -eq 0 ]; then
-            echo "::error::Java compilation produced no class files."
-            exit 1
-          fi
+
           "$BT/d8" --release --min-api 33 \
             --lib "$ANDROID_JAR" \
             --classpath "$W/stubcls" \
@@ -314,35 +337,50 @@ jobs:
           mapfile -t DEX_OUTPUTS < <(
             find "$W/dex" -maxdepth 1 -type f -name '*.dex' -printf '%f\n' | sort -V
           )
+
           if [ "${#DEX_OUTPUTS[@]}" -eq 0 ]; then
-            echo "::error::D8 did not produce any DEX files."
+            echo "::error::D8 produced no DEX files."
             exit 1
           fi
 
+          # Inject Control Center DEX after all Apktool DEX files.
           N="$BASE_DEX_COUNT"
-          INJECTED_DEX=()
+          N=$((N + 1))
+
+          CC_DEX_INDEX="$N"
+          cp "$CC_DEX" "$W/inject/classes${N}.dex"
+
+          # Inject iOS Adds DEX files after Control Center.
           for dex_file in "${DEX_OUTPUTS[@]}"; do
             N=$((N + 1))
-            target="classes${N}.dex"
-            cp "$W/dex/$dex_file" "$W/inject/$target"
-            INJECTED_DEX+=("$target")
+            cp "$W/dex/$dex_file" "$W/inject/classes${N}.dex"
           done
 
-          # Add the newly numbered DEX files to the unsigned Apktool APK.
+          mapfile -t INJECTED_DEX < <(
+            find "$W/inject" -maxdepth 1 -type f -name '*.dex' -printf '%f\n' | sort -V
+          )
+
           (cd "$W/inject" && zip -q -X "$UNSIGNED_APK" "${INJECTED_DEX[@]}")
 
-          echo "Injected ${#DEX_OUTPUTS[@]} iOS Adds DEX file(s)."
+          echo "Control Center injected as classes${CC_DEX_INDEX}.dex"
+          echo "iOS Adds DEX files: ${#DEX_OUTPUTS[@]}"
           echo "EXPECTED_DEX=$N" >> "$GITHUB_ENV"
+          echo "CC_DEX_INDEX=$CC_DEX_INDEX" >> "$GITHUB_ENV"
+          echo "APP_DEX_START=$((CC_DEX_INDEX + 1))" >> "$GITHUB_ENV"
+
           unzip -Z1 "$UNSIGNED_APK" | grep -E '^classes[0-9]*\.dex$' | sort -V
 
       - name: Align APK
         shell: bash
         run: |
           set -euo pipefail
+
           "$BT/zipalign" -f -p 4 \
             "$GITHUB_WORKSPACE/dist/iOS-Extra-unsigned.apk" \
             "$GITHUB_WORKSPACE/dist/iOS-Extra-aligned.apk"
+
           "$BT/zipalign" -c 4 "$GITHUB_WORKSPACE/dist/iOS-Extra-aligned.apk"
+
           echo "APK alignment verified."
 
       - name: Sign APK
@@ -354,23 +392,27 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
+
           SIGNED_APK="$GITHUB_WORKSPACE/dist/iOS-Extra.apk"
           ALIGNED_APK="$GITHUB_WORKSPACE/dist/iOS-Extra-aligned.apk"
 
           HAS_KEYSTORE=false
+
           if [ -n "${KEYSTORE_BASE64:-}" ] || [ -n "${KEYSTORE_PASSWORD:-}" ] || [ -n "${KEY_ALIAS:-}" ] || [ -n "${KEY_PASSWORD:-}" ]; then
             HAS_KEYSTORE=true
           fi
 
           if [ "$HAS_KEYSTORE" = true ]; then
             if [ -z "${KEYSTORE_BASE64:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ]; then
-              echo "::error::Keystore secrets are partially configured. Set KEYSTORE_BASE64, KEYSTORE_PASSWORD and KEY_ALIAS, or remove all keystore secrets to use the temporary signing key."
+              echo "::error::Keystore secrets are partially configured."
               exit 1
             fi
 
             printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/release.jks"
             test -s "$GITHUB_WORKSPACE/release.jks"
+
             export KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+
             "$BT/apksigner" sign \
               --ks "$GITHUB_WORKSPACE/release.jks" \
               --ks-key-alias "$KEY_ALIAS" \
@@ -379,7 +421,8 @@ jobs:
               --out "$SIGNED_APK" \
               "$ALIGNED_APK"
           else
-            echo "::warning::No release keystore secrets found. Signing with a temporary key; this APK cannot update an installation signed with another key."
+            echo "::warning::Using temporary signing key."
+
             keytool -genkeypair -noprompt \
               -keystore "$GITHUB_WORKSPACE/temporary.jks" \
               -storetype PKCS12 \
@@ -388,6 +431,7 @@ jobs:
               -alias ios-extra \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=iOS Extra"
+
             "$BT/apksigner" sign \
               --ks "$GITHUB_WORKSPACE/temporary.jks" \
               --ks-key-alias ios-extra \
@@ -404,8 +448,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           APK="$GITHUB_WORKSPACE/dist/iOS-Extra.apk"
           VERIFY_DIR="$RUNNER_TEMP/ios-extra-verify"
+
           mkdir -p "$VERIFY_DIR"
           test -s "$APK"
 
@@ -415,54 +461,73 @@ jobs:
           unzip -Z1 "$APK" > "$VERIFY_DIR/apk-files.txt"
 
           grep -q "package: name='com.controlcenter.lite'" "$VERIFY_DIR/badging.txt" \
-            || { echo "::error::Unexpected package name; expected com.controlcenter.lite."; exit 1; }
+            || { echo "::error::Unexpected package name."; exit 1; }
 
           DEX_COUNT="$(grep -cE '^classes[0-9]*\.dex$' "$VERIFY_DIR/apk-files.txt" || true)"
+
           echo "DEX files: $DEX_COUNT (expected $EXPECTED_DEX)"
+
           if [ "$DEX_COUNT" -ne "$EXPECTED_DEX" ]; then
             echo "::error::DEX count mismatch."
             exit 1
           fi
 
-          # Verify every numbered DEX is present with no gaps.
           for ((i=1; i<=EXPECTED_DEX; i++)); do
             if [ "$i" -eq 1 ]; then
               dex_entry='classes.dex'
             else
               dex_entry="classes${i}.dex"
             fi
+
             grep -Fxq "$dex_entry" "$VERIFY_DIR/apk-files.txt" \
-              || { echo "::error::Missing DEX entry $dex_entry."; exit 1; }
+              || { echo "::error::Missing $dex_entry."; exit 1; }
           done
 
           grep -Fxq 'assets/xposed_init' "$VERIFY_DIR/apk-files.txt" \
-            || { echo "::error::assets/xposed_init is missing."; exit 1; }
+            || { echo "::error::xposed_init is missing."; exit 1; }
+
           grep -Fxq 'resources.arsc' "$VERIFY_DIR/apk-files.txt" \
             || { echo "::error::resources.arsc is missing."; exit 1; }
+
           unzip -p "$APK" assets/xposed_init | grep -Fxq 'com.my.iosadds.MainHook' \
-            || { echo "::error::xposed_init is missing com.my.iosadds.MainHook."; exit 1; }
+            || { echo "::error::MainHook is missing."; exit 1; }
 
           grep -Fq 'com.my.iosadds.MainActivity' "$VERIFY_DIR/manifest-tree.txt" \
-            || { echo "::error::iOS Adds MainActivity is missing from the manifest."; exit 1; }
-          grep -Fq 'com.my.iosadds.BackupActivity' "$VERIFY_DIR/manifest-tree.txt" \
-            || { echo "::error::BackupActivity is missing from the manifest."; exit 1; }
-          grep -Fq 'xposedmodule' "$VERIFY_DIR/manifest-tree.txt" \
-            || { echo "::error::xposedmodule metadata is missing from the manifest."; exit 1; }
+            || { echo "::error::MainActivity is missing."; exit 1; }
 
-          # D8 may emit more than one DEX. Check all DEX files appended after
-          # the Apktool DEX set instead of assuming classes(N+1).dex is the last.
-          APP_DEX_START=$((BASE_DEX_COUNT + 1))
+          grep -Fq 'com.my.iosadds.BackupActivity' "$VERIFY_DIR/manifest-tree.txt" \
+            || { echo "::error::BackupActivity is missing."; exit 1; }
+
+          grep -Fq 'xposedmodule' "$VERIFY_DIR/manifest-tree.txt" \
+            || { echo "::error::Xposed metadata is missing."; exit 1; }
+
+          # Verify Control Center SettingsProvider.
+          CC_ENTRY="classes${CC_DEX_INDEX}.dex"
+
+          unzip -p "$APK" "$CC_ENTRY" > "$VERIFY_DIR/controlcenter.dex"
+
+          grep -aFq 'Ldev/flexy/controlcenter/SettingsProvider;' \
+            "$VERIFY_DIR/controlcenter.dex" \
+            || { echo "::error::SettingsProvider is missing from Control Center DEX."; exit 1; }
+
+          echo "SettingsProvider verified."
+
+          # Verify iOS Adds classes.
           : > "$VERIFY_DIR/iosadds-dex.bin"
+
           for ((i=APP_DEX_START; i<=EXPECTED_DEX; i++)); do
             dex_entry="classes${i}.dex"
             unzip -p "$APK" "$dex_entry" >> "$VERIFY_DIR/iosadds-dex.bin"
           done
-          grep -a -q 'Lcom/my/iosadds/MainHook;' "$VERIFY_DIR/iosadds-dex.bin" \
-            || { echo "::error::MainHook class was not found in the appended iOS Adds DEX files."; exit 1; }
-          grep -a -q 'Lcom/my/iosadds/MainActivity;' "$VERIFY_DIR/iosadds-dex.bin" \
-            || { echo "::error::MainActivity class was not found in the appended iOS Adds DEX files."; exit 1; }
-          grep -a -q 'Lcom/my/iosadds/BackupActivity;' "$VERIFY_DIR/iosadds-dex.bin" \
-            || { echo "::error::BackupActivity class was not found in the appended iOS Adds DEX files."; exit 1; }
+
+          grep -aFq 'Lcom/my/iosadds/MainHook;' "$VERIFY_DIR/iosadds-dex.bin" \
+            || { echo "::error::MainHook class missing from DEX."; exit 1; }
+
+          grep -aFq 'Lcom/my/iosadds/MainActivity;' "$VERIFY_DIR/iosadds-dex.bin" \
+            || { echo "::error::MainActivity class missing from DEX."; exit 1; }
+
+          grep -aFq 'Lcom/my/iosadds/BackupActivity;' "$VERIFY_DIR/iosadds-dex.bin" \
+            || { echo "::error::BackupActivity class missing from DEX."; exit 1; }
 
           echo "Signed APK verification passed."
 
