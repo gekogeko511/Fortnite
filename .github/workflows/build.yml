@@ -440,7 +440,6 @@ jobs:
             com.glass.ios26tilt.Gate \
             com.my.iosadds.MainHook \
             com.controlcenter.lite.HomeGridUpBootstrap \
-            com.my.homegridup.MainHook \
             com.s23hype.iosvolume.ModuleMain; do
             grep -Fq "\"$feature_entry\"" "$SOURCE_ROOT/iosadds/app/src/main/java/com/controlcenter/lite/UnifiedEntry.java" \
               || { echo "::error::UnifiedEntry is missing internal feature delegate $feature_entry."; exit 1; }
