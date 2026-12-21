@@ -390,6 +390,51 @@ jobs:
           set -euo pipefail
           python3 "$SOURCE_ROOT/tools/verify_controlcenter_385.py" "$SOURCE_ROOT"
 
+      - name: Remove the six confirmed duplicate PixelStatusIcons classes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          # Keep the canonical implementations in the primary smali tree.
+          # Remove only the six class files proven duplicate by the previous
+          # APK verification log; do not remove the whole package or DEX.
+          BASE="smali/dev/flexy/pixelstatusicons"
+          DUP="smali_classes4/dev/flexy/pixelstatusicons"
+          CLASSES=(
+            "BatteryHook.smali"
+            'BatteryHook$hookCompose$1.smali'
+            "IconOrderHook.smali"
+            'IconOrderHook$1.smali'
+            "ScaleHook.smali"
+            'ScaleHook$1.smali'
+          )
+
+          test -d "$BASE" || { echo "::error::Canonical PixelStatusIcons smali directory is missing: $BASE"; exit 1; }
+          test -d "$DUP" || { echo "::error::Duplicate PixelStatusIcons smali directory is missing: $DUP"; exit 1; }
+
+          for class_file in "${CLASSES[@]}"; do
+            if [ ! -s "$BASE/$class_file" ]; then
+              echo "::error::Canonical class is missing: $BASE/$class_file"
+              exit 1
+            fi
+            if [ ! -s "$DUP/$class_file" ]; then
+              echo "::error::Expected duplicate was not found: $DUP/$class_file"
+              exit 1
+            fi
+          done
+
+          for class_file in "${CLASSES[@]}"; do
+            rm "$DUP/$class_file"
+            echo "Removed duplicate: $DUP/$class_file"
+          done
+
+          for class_file in "${CLASSES[@]}"; do
+            test -s "$BASE/$class_file"
+            test ! -e "$DUP/$class_file"
+          done
+          echo "Removed exactly ${#CLASSES[@]} confirmed duplicate class files; canonical copies retained."
+
       - name: Sanity-check project and determine base DEX count
         shell: bash
         run: |
