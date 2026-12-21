@@ -293,6 +293,19 @@ jobs:
           rm -rf "$VOLUME_ROOT"
           mkdir -p "$VOLUME_ROOT"
           tar -C "$VOLUME_SOURCE" -cf - . | tar -C "$VOLUME_ROOT" -xf -
+          # AGP 9.x provides built-in Kotlin support. Remove the legacy Kotlin
+          # Gradle plugin from this scratch build to avoid the AGP 9 plugin conflict.
+          python3 - "$VOLUME_ROOT/build.gradle.kts" "$VOLUME_ROOT/app/build.gradle.kts" <<'PYKOTLIN'
+          import pathlib, re, sys
+          for name in sys.argv[1:]:
+              path = pathlib.Path(name)
+              content = path.read_text(encoding="utf-8")
+              content, count = re.subn(r'^\s*id\(["\']org\.jetbrains\.kotlin\.android["\']\)(?:\s+version\s+["\'][^"\']+["\'])?(?:\s+apply\s+false)?\s*\n', '', content, flags=re.M)
+              if count != 1:
+                  raise SystemExit(f"Expected to remove one legacy Kotlin plugin declaration from {path}; found {count}")
+              path.write_text(content, encoding="utf-8")
+          PYKOTLIN
+          ! grep -R -n 'org.jetbrains.kotlin.android' "$VOLUME_ROOT/build.gradle.kts" "$VOLUME_ROOT/app/build.gradle.kts"
           rm -f \
             "$VOLUME_ROOT/app/src/main/java/com/s23hype/iosvolume/MainActivity.kt" \
             "$VOLUME_ROOT/app/src/main/java/com/s23hype/iosvolume/WelcomeFlow.kt" \
