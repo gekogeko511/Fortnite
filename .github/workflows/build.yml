@@ -275,6 +275,12 @@ jobs:
           echo "PROJECT_DIR=$GITHUB_WORKSPACE/build_project" >> "$GITHUB_ENV"
           echo "SOURCE_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
 
+      - name: Remove six confirmed duplicate PixelStatusIcons class definitions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$SOURCE_ROOT/tools/prune_known_duplicate_smali.py" "$PROJECT_DIR"
+
       - name: Build iOSVolume source payload (without its standalone settings UI)
         shell: bash
         run: |
@@ -285,7 +291,8 @@ jobs:
           PAYLOAD="$GITHUB_WORKSPACE/volume_payload"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           test -s "$VOLUME_SOURCE/app/src/main/java/com/s23hype/iosvolume/ModuleMain.kt"
-          test -s "$VOLUME_SOURCE/app/src/main/resources/META-INF/xposed/module.prop"
+          test -s "$SOURCE_ROOT/iosadds/app/src/main/java/com/controlcenter/lite/UnifiedEntry.java"
+          test -s "$SOURCE_ROOT/iosadds/xposed-stub/src/main/java/de/robv/android/xposed/IXposedHookLoadPackage.java"
 
           # Build a scratch copy so the reference source remains complete, but
           # the standalone iOSVolume activity and onboarding screens are not
@@ -293,19 +300,23 @@ jobs:
           rm -rf "$VOLUME_ROOT"
           mkdir -p "$VOLUME_ROOT"
           tar -C "$VOLUME_SOURCE" -cf - . | tar -C "$VOLUME_ROOT" -xf -
-          # AGP 9.x provides built-in Kotlin support. Remove the legacy Kotlin
-          # Gradle plugin from this scratch build to avoid the AGP 9 plugin conflict.
+          # AGP 9.5 includes built-in Kotlin support. Remove the external Kotlin
+          # Gradle plugin from this scratch build to avoid its AGP 9.x conflict;
+          # source files and Kotlin compile settings remain unchanged.
           python3 - "$VOLUME_ROOT/build.gradle.kts" "$VOLUME_ROOT/app/build.gradle.kts" <<'PYKOTLIN'
           import pathlib, re, sys
-          for name in sys.argv[1:]:
-              path = pathlib.Path(name)
-              content = path.read_text(encoding="utf-8")
-              content, count = re.subn(r'^\s*id\(["\']org\.jetbrains\.kotlin\.android["\']\)(?:\s+version\s+["\'][^"\']+["\'])?(?:\s+apply\s+false)?\s*\n', '', content, flags=re.M)
+          for file_name in sys.argv[1:]:
+              path = pathlib.Path(file_name)
+              text = path.read_text(encoding="utf-8")
+              text, count = re.subn(
+                  r'(?m)^\s*id\("org\.jetbrains\.kotlin\.android"\)(?:\s+version\s+"[^"]+")?(?:\s+apply\s+false)?\s*\n',
+                  "", text
+              )
               if count != 1:
-                  raise SystemExit(f"Expected to remove one legacy Kotlin plugin declaration from {path}; found {count}")
-              path.write_text(content, encoding="utf-8")
+                  raise SystemExit(f"Expected to remove one external Kotlin plugin declaration from {path}; found {count}")
+              path.write_text(text, encoding="utf-8")
           PYKOTLIN
-          ! grep -R -n 'org.jetbrains.kotlin.android' "$VOLUME_ROOT/build.gradle.kts" "$VOLUME_ROOT/app/build.gradle.kts"
+          ! grep -R -q 'org.jetbrains.kotlin.android' "$VOLUME_ROOT/build.gradle.kts" "$VOLUME_ROOT/app/build.gradle.kts"
           rm -f \
             "$VOLUME_ROOT/app/src/main/java/com/s23hype/iosvolume/MainActivity.kt" \
             "$VOLUME_ROOT/app/src/main/java/com/s23hype/iosvolume/WelcomeFlow.kt" \
@@ -322,13 +333,32 @@ jobs:
           test ! -e "$VOLUME_ROOT/app/src/main/java/com/s23hype/iosvolume/MainActivity.kt"
           ! grep -q 'android:name=".MainActivity"' "$VOLUME_ROOT/app/src/main/AndroidManifest.xml"
 
+          # Compile the legacy Xposed API surface as a compile-only JAR. The
+          # real API is supplied by LSPosed at runtime; none of these stubs are
+          # copied into the final APK's DEX files.
+          STUB_SOURCE="$SOURCE_ROOT/iosadds/xposed-stub/src/main/java/de/robv/android/xposed"
+          STUB_BUILD="$GITHUB_WORKSPACE/iosvolume-xposed-stubs"
+          mkdir -p "$STUB_BUILD/classes" "$VOLUME_ROOT/app/libs"
+          mapfile -d '' -t XPOSED_STUB_SOURCES < <(
+            find "$STUB_SOURCE" -type f -name '*.java' -print0 | sort -z
+          )
+          if [ "${#XPOSED_STUB_SOURCES[@]}" -eq 0 ]; then
+            echo "::error::Legacy Xposed compile-time stubs are missing."
+            exit 1
+          fi
+          javac -encoding UTF-8 -nowarn -source 17 -target 17 \
+            -d "$STUB_BUILD/classes" "${XPOSED_STUB_SOURCES[@]}"
+          jar --create --file "$VOLUME_ROOT/app/libs/xposed-api-stubs.jar" \
+            -C "$STUB_BUILD/classes" .
+          test -s "$VOLUME_ROOT/app/libs/xposed-api-stubs.jar"
+
           gradle --no-daemon --stacktrace --max-workers=2 --console=plain \
             -p "$VOLUME_ROOT" :app:assembleDebug \
             2>&1 | tee "$GITHUB_WORKSPACE/dist/iosvolume-gradle.log"
           test -s "$VOLUME_APK"
 
           rm -rf "$PAYLOAD"
-          mkdir -p "$PAYLOAD/dex" "$PAYLOAD/META-INF/xposed"
+          mkdir -p "$PAYLOAD/dex"
           mapfile -t VOLUME_DEX_ENTRIES < <(
             unzip -Z1 "$VOLUME_APK" | grep -E '^classes([0-9]+)?\.dex$' | sort -V
           )
@@ -347,6 +377,7 @@ jobs:
             --require-class com.s23hype.iosvolume.ModuleMain \
             --require-class com.s23hype.iosvolume.VolumeSettings \
             --forbid-prefix 'Lkotlin/' \
+            --forbid-prefix 'Lde/robv/android/xposed/' \
             "$PAYLOAD"/dex/classes*.dex
 
           # Fail the build if Kotlin sources were not compiled into the payload.
@@ -369,11 +400,9 @@ jobs:
             echo "::error::The original iOSVolume activity was unexpectedly compiled into the merged payload."
             exit 1
           fi
-          for resource in module.prop java_init.list scope.list; do
-            cp "$VOLUME_ROOT/app/src/main/resources/META-INF/xposed/$resource" "$PAYLOAD/META-INF/xposed/$resource"
-          done
-          grep -Fxq 'com.s23hype.iosvolume.ModuleMain' "$PAYLOAD/META-INF/xposed/java_init.list"
-          grep -Fxq 'com.android.systemui' "$PAYLOAD/META-INF/xposed/scope.list"
+          grep -Fq 'de.robv.android.xposed.IXposedHookLoadPackage' \
+            "$VOLUME_SOURCE/app/src/main/java/com/s23hype/iosvolume/ModuleMain.kt" \
+            || { echo "::error::iOSVolume has not been migrated to the unified legacy Xposed runtime."; exit 1; }
           echo "VOLUME_PAYLOAD_DIR=$PAYLOAD" >> "$GITHUB_ENV"
           echo "Built iOSVolume source payload with ${#VOLUME_DEX_ENTRIES[@]} DEX file(s)."
 
@@ -390,51 +419,6 @@ jobs:
           set -euo pipefail
           python3 "$SOURCE_ROOT/tools/verify_controlcenter_385.py" "$SOURCE_ROOT"
 
-      - name: Remove the six confirmed duplicate PixelStatusIcons classes
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$PROJECT_DIR"
-
-          # Keep the canonical implementations in the primary smali tree.
-          # Remove only the six class files proven duplicate by the previous
-          # APK verification log; do not remove the whole package or DEX.
-          BASE="smali/dev/flexy/pixelstatusicons"
-          DUP="smali_classes4/dev/flexy/pixelstatusicons"
-          CLASSES=(
-            "BatteryHook.smali"
-            'BatteryHook$hookCompose$1.smali'
-            "IconOrderHook.smali"
-            'IconOrderHook$1.smali'
-            "ScaleHook.smali"
-            'ScaleHook$1.smali'
-          )
-
-          test -d "$BASE" || { echo "::error::Canonical PixelStatusIcons smali directory is missing: $BASE"; exit 1; }
-          test -d "$DUP" || { echo "::error::Duplicate PixelStatusIcons smali directory is missing: $DUP"; exit 1; }
-
-          for class_file in "${CLASSES[@]}"; do
-            if [ ! -s "$BASE/$class_file" ]; then
-              echo "::error::Canonical class is missing: $BASE/$class_file"
-              exit 1
-            fi
-            if [ ! -s "$DUP/$class_file" ]; then
-              echo "::error::Expected duplicate was not found: $DUP/$class_file"
-              exit 1
-            fi
-          done
-
-          for class_file in "${CLASSES[@]}"; do
-            rm "$DUP/$class_file"
-            echo "Removed duplicate: $DUP/$class_file"
-          done
-
-          for class_file in "${CLASSES[@]}"; do
-            test -s "$BASE/$class_file"
-            test ! -e "$DUP/$class_file"
-          done
-          echo "Removed exactly ${#CLASSES[@]} confirmed duplicate class files; canonical copies retained."
-
       - name: Sanity-check project and determine base DEX count
         shell: bash
         run: |
@@ -442,21 +426,25 @@ jobs:
           cd "$PROJECT_DIR"
 
           test -s assets/xposed_init
+          grep -Fxq 'com.controlcenter.lite.UnifiedEntry' assets/xposed_init \
+            || { echo "::error::assets/xposed_init must register the single UnifiedEntry dispatcher."; exit 1; }
+          test "$(wc -l < assets/xposed_init | tr -d ' ')" -eq 1 \
+            || { echo "::error::Unified iOS Extra must have exactly one legacy loader entry."; exit 1; }
           test -s "$SOURCE_ROOT/modules/controlcenter-3.85/classes.dex" \
             || { echo "::error::Control Center 3.85 DEX payload is missing."; exit 1; }
-          grep -Fxq 'dev.flexy.controlcenter.Entry' assets/xposed_init \
-            || { echo "::error::assets/xposed_init does not list the Control Center 3.85 entry point."; exit 1; }
-          if grep -Fxq 'com.controlcenter.lite.Entry' assets/xposed_init; then
-            echo "::error::The legacy Control Center entry point is still active."; exit 1
-          fi
+          grep -Fq 'dev.flexy.controlcenter.Entry' "$SOURCE_ROOT/iosadds/app/src/main/java/com/controlcenter/lite/UnifiedEntry.java" \
+            || { echo "::error::UnifiedEntry does not delegate to Control Center 3.85."; exit 1; }
           grep -q 'dev.flexy.controlcenter.SettingsProvider' AndroidManifest.xml \
             || { echo "::error::Control Center 3.85 settings provider is missing from the manifest."; exit 1; }
-          grep -Fxq 'com.my.iosadds.MainHook' assets/xposed_init \
-            || { echo "::error::assets/xposed_init does not list com.my.iosadds.MainHook."; exit 1; }
-          grep -Fxq 'com.controlcenter.lite.HomeGridUpBootstrap' assets/xposed_init \
-            || { echo "::error::Home Grid Up preference bridge is not registered."; exit 1; }
-          grep -Fxq 'com.my.homegridup.MainHook' assets/xposed_init \
-            || { echo "::error::Original Home Grid Up launcher hook is not registered."; exit 1; }
+          for feature_entry in \
+            com.glass.ios26tilt.Gate \
+            com.my.iosadds.MainHook \
+            com.controlcenter.lite.HomeGridUpBootstrap \
+            com.my.homegridup.MainHook \
+            com.s23hype.iosvolume.ModuleMain; do
+            grep -Fq "\"$feature_entry\"" "$SOURCE_ROOT/iosadds/app/src/main/java/com/controlcenter/lite/UnifiedEntry.java" \
+              || { echo "::error::UnifiedEntry is missing internal feature delegate $feature_entry."; exit 1; }
+          done
           grep -q 'com.s23hype.iosvolume.SettingsProvider' AndroidManifest.xml \
             || { echo "::error::iOSVolume settings provider is missing from the host manifest."; exit 1; }
           if grep -q 'com.s23hype.iosvolume.MainActivity' AndroidManifest.xml; then
@@ -599,6 +587,18 @@ jobs:
             || { echo "::error::iOSVolume/Home Grid Up native settings pages did not compile."; exit 1; }
           test -f "$W/cls/com/controlcenter/lite/HomeGridUpBootstrap.class" \
             || { echo "::error::Home Grid Up preference bridge did not compile."; exit 1; }
+          test -f "$W/cls/com/controlcenter/lite/UnifiedEntry.class" \
+            || { echo "::error::The single unified LSPosed entry point did not compile."; exit 1; }
+
+          # Verify the dispatcher exposes all legacy lifecycle methods before D8.
+          javap -classpath "$W/cls:$W/stubcls" -p com.controlcenter.lite.UnifiedEntry \
+            > "$W/UnifiedEntry.javap"
+          grep -Fq 'handleLoadPackage(' "$W/UnifiedEntry.javap" \
+            || { echo "::error::UnifiedEntry does not expose handleLoadPackage."; exit 1; }
+          grep -Fq 'initZygote(' "$W/UnifiedEntry.javap" \
+            || { echo "::error::UnifiedEntry does not expose initZygote."; exit 1; }
+          grep -Fq 'handleInitPackageResources(' "$W/UnifiedEntry.javap" \
+            || { echo "::error::UnifiedEntry does not expose resource callbacks."; exit 1; }
 
           # Verify the generated page builders read the active Page.id field.
           # A previous compile-time stub declared `final String id = ""`; javac
@@ -690,14 +690,9 @@ jobs:
           cp "$CC_MODULE_DEX" "$W/inject/$CC_TARGET"
           INJECTED_DEX+=("$CC_TARGET")
 
-          # Modern libxposed metadata lives at the APK root. It is separate
-          # from the legacy assets/xposed_init list used by other modules.
-          mkdir -p "$W/inject/META-INF/xposed"
-          cp "$VOLUME_PAYLOAD_DIR/META-INF/xposed/"* "$W/inject/META-INF/xposed/"
-
-          # Add all newly numbered DEX files and module metadata to the APK.
-          (cd "$W/inject" && zip -q -X "$UNSIGNED_APK" "${INJECTED_DEX[@]}" \
-            META-INF/xposed/module.prop META-INF/xposed/java_init.list META-INF/xposed/scope.list)
+          # Add all newly numbered DEX files. The unified module uses one
+          # legacy Xposed loader entry and does not ship modern LibXposed metadata.
+          (cd "$W/inject" && zip -q -X "$UNSIGNED_APK" "${INJECTED_DEX[@]}")
 
           echo "Injected ${#DEX_OUTPUTS[@]} iOS Extra Java DEX file(s), ${#HOMEGRID_DEX_FILES[@]} Home Grid Up DEX file(s), ${#VOLUME_DEX_FILES[@]} iOSVolume source DEX file(s), and Control Center 3.85."
           echo "EXPECTED_DEX=$N" >> "$GITHUB_ENV"
@@ -813,24 +808,25 @@ jobs:
           # files, and prove that every manifest provider is present in the APK.
           python3 "$SOURCE_ROOT/tools/verify_dex_classes.py" \
             --manifest "$PROJECT_DIR/AndroidManifest.xml" \
+            --require-class com.controlcenter.lite.UnifiedEntry \
             --require-class com.s23hype.iosvolume.SettingsProvider \
             --require-class com.s23hype.iosvolume.ModuleMain \
+            --require-class dev.flexy.controlcenter.Entry \
+            --require-class com.glass.ios26tilt.Gate \
+            --require-class com.my.iosadds.MainHook \
+            --require-class com.controlcenter.lite.HomeGridUpBootstrap \
+            --require-class com.my.homegridup.MainHook \
+            --forbid-prefix 'Lde/robv/android/xposed/' \
             "$VERIFY_DIR"/dex/classes*.dex
 
           grep -Fxq 'assets/xposed_init' "$VERIFY_DIR/apk-files.txt" \
             || { echo "::error::assets/xposed_init is missing."; exit 1; }
           grep -Fxq 'resources.arsc' "$VERIFY_DIR/apk-files.txt" \
             || { echo "::error::resources.arsc is missing."; exit 1; }
-          unzip -p "$APK" assets/xposed_init | grep -Fxq 'com.my.iosadds.MainHook' \
-            || { echo "::error::xposed_init is missing com.my.iosadds.MainHook."; exit 1; }
-          unzip -p "$APK" assets/xposed_init | grep -Fxq 'com.controlcenter.lite.HomeGridUpBootstrap' \
-            || { echo "::error::xposed_init is missing the Home Grid Up preference bridge."; exit 1; }
-          unzip -p "$APK" assets/xposed_init | grep -Fxq 'com.my.homegridup.MainHook' \
-            || { echo "::error::xposed_init is missing the original Home Grid Up launcher hook."; exit 1; }
-          unzip -p "$APK" assets/xposed_init | grep -Fxq 'dev.flexy.controlcenter.Entry' \
-            || { echo "::error::xposed_init is missing Control Center 3.85 Entry."; exit 1; }
-          if unzip -p "$APK" assets/xposed_init | grep -Fxq 'com.controlcenter.lite.Entry'; then
-            echo "::error::Legacy Control Center Entry is still registered."; exit 1
+          unzip -p "$APK" assets/xposed_init | grep -Fxq 'com.controlcenter.lite.UnifiedEntry' \
+            || { echo "::error::the single UnifiedEntry loader is missing from xposed_init."; exit 1; }
+          if unzip -p "$APK" assets/xposed_init | wc -l | grep -vq '^1$'; then
+            echo "::error::the final APK must have exactly one Xposed loader entry."; exit 1
           fi
 
           grep -Fq 'com.my.iosadds.MainActivity' "$VERIFY_DIR/manifest-tree.txt" \
@@ -844,16 +840,16 @@ jobs:
           if grep -Fq 'com.s23hype.iosvolume.MainActivity' "$VERIFY_DIR/manifest-tree.txt"; then
             echo "::error::Original iOSVolume settings activity leaked into the iOS Extra manifest."; exit 1
           fi
-          for resource in module.prop java_init.list scope.list; do
-            grep -Fxq "META-INF/xposed/$resource" "$VERIFY_DIR/apk-files.txt" \
-              || { echo "::error::iOSVolume libxposed metadata file is missing: $resource"; exit 1; }
-          done
-          unzip -p "$APK" META-INF/xposed/java_init.list | grep -Fxq 'com.s23hype.iosvolume.ModuleMain' \
-            || { echo "::error::iOSVolume ModuleMain is not registered."; exit 1; }
-          unzip -p "$APK" META-INF/xposed/scope.list | grep -Fxq 'com.android.systemui' \
-            || { echo "::error::iOSVolume System UI scope metadata is incorrect."; exit 1; }
+          if grep -q '^META-INF/xposed/' "$VERIFY_DIR/apk-files.txt"; then
+            echo "::error::Modern LibXposed metadata must not be packaged in the single legacy-loader build."; exit 1
+          fi
+          unzip -p "$APK" AndroidManifest.xml >/dev/null
+          unzip -p "$APK" assets/xposed_init | grep -Fxq 'com.controlcenter.lite.UnifiedEntry' \
+            || { echo "::error::UnifiedEntry is not registered in the final APK."; exit 1; }
           grep -Fq 'xposedmodule' "$VERIFY_DIR/manifest-tree.txt" \
             || { echo "::error::xposedmodule metadata is missing from the manifest."; exit 1; }
+          grep -Fq 'xposedminversion' "$VERIFY_DIR/manifest-tree.txt" \
+            || { echo "::error::legacy Xposed minimum version metadata is missing."; exit 1; }
 
           # D8 may emit more than one DEX. Check all DEX files appended after
           # the Apktool DEX set instead of assuming classes(N+1).dex is the last.
@@ -863,6 +859,8 @@ jobs:
             dex_entry="classes${i}.dex"
             unzip -p "$APK" "$dex_entry" >> "$VERIFY_DIR/iosadds-dex.bin"
           done
+          grep -a -q 'Lcom/controlcenter/lite/UnifiedEntry;' "$VERIFY_DIR/iosadds-dex.bin" \
+            || { echo "::error::UnifiedEntry dispatcher class was not found in the appended iOS Adds DEX files."; exit 1; }
           grep -a -q 'Lcom/my/iosadds/MainHook;' "$VERIFY_DIR/iosadds-dex.bin" \
             || { echo "::error::MainHook class was not found in the appended iOS Adds DEX files."; exit 1; }
           grep -a -q 'Lcom/my/iosadds/MainActivity;' "$VERIFY_DIR/iosadds-dex.bin" \
