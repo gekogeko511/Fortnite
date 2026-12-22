@@ -115,8 +115,8 @@ jobs:
               && [ -f "$candidate/iosadds/app/src/main/java/com/controlcenter/lite/IntegrationPages.java" ] \
               && [ -f "$candidate/iosadds/app/src/main/java/com/controlcenter/lite/HomeGridUpBootstrap.java" ] \
               && [ -f "$candidate/iosvolume/app/src/main/java/com/s23hype/iosvolume/ModuleMain.kt" ] \
-              && [ -s "$candidate/integrations/homegridup/classes.dex" ] \
-              && [ -s "$candidate/integrations/homegridup/classes2.dex" ] \
+              && [ -s "$candidate/iosadds/app/src/main/java/com/my/homegridup/MainHook.java" ] \
+              && [ -s "$candidate/iosadds/app/src/main/java/com/my/homegridup/Renamer.java" ] \
               && [ -s "$candidate/tools/verify_integrations.py" ] \
               && [ -s "$candidate/tools/verify_settings_migration.py" ]
           }
@@ -209,8 +209,8 @@ jobs:
                      && grep -qE '(^|/)iosadds/app/src/main/java/com/controlcenter/lite/IntegrationPages\.java$' "$zip_list" \
                      && grep -qE '(^|/)iosadds/app/src/main/java/com/controlcenter/lite/HomeGridUpBootstrap\.java$' "$zip_list" \
                      && grep -qE '(^|/)iosvolume/app/src/main/java/com/s23hype/iosvolume/ModuleMain\.kt$' "$zip_list" \
-                     && grep -qE '(^|/)integrations/homegridup/classes\.dex$' "$zip_list" \
-                     && grep -qE '(^|/)integrations/homegridup/classes2\.dex$' "$zip_list" \
+                     && grep -qE '(^|/)iosadds/app/src/main/java/com/my/homegridup/MainHook\.java$' "$zip_list" \
+                     && grep -qE '(^|/)iosadds/app/src/main/java/com/my/homegridup/Renamer\.java$' "$zip_list" \
                      && grep -qE '(^|/)tools/verify_integrations\.py$' "$zip_list" \
                      && grep -qE '(^|/)tools/verify_settings_migration\.py$' "$zip_list"; then
                     printf '%s\0' "$zip_file"
@@ -412,6 +412,10 @@ jobs:
           set -euo pipefail
           python3 "$SOURCE_ROOT/tools/verify_settings_migration.py" "$SOURCE_ROOT"
           python3 "$SOURCE_ROOT/tools/verify_integrations.py" "$SOURCE_ROOT"
+          python3 "$SOURCE_ROOT/tools/verify_language_integration.py" "$SOURCE_ROOT"
+          python3 "$SOURCE_ROOT/tools/verify_live_config.py" "$SOURCE_ROOT"
+          python3 "$SOURCE_ROOT/tools/verify_live_gate.py"
+          bash "$SOURCE_ROOT/tools/run_jvm_tests.sh"
 
       - name: Verify Control Center 3.85 module integration
         shell: bash
@@ -582,12 +586,29 @@ jobs:
             || { echo "::error::ExternalPages did not compile; the migrated settings pages would be absent from the APK."; exit 1; }
           test -f "$W/cls/com/controlcenter/lite/IosAddsPages.class" \
             || { echo "::error::IosAddsPages did not compile; the unified iOS settings pages would be absent from the APK."; exit 1; }
+          test -f "$W/cls/com/controlcenter/lite/FixedLayoutProfile.class" \
+            || { echo "::error::FixedLayoutProfile did not compile; the selected layout would not be applied."; exit 1; }
+          test -f "$W/cls/com/controlcenter/lite/DefaultProfile.class" \
+            || { echo "::error::DefaultProfile did not compile; supplied defaults would not be installed."; exit 1; }
           test -f "$W/cls/com/controlcenter/lite/IntegrationPages.class" \
             || { echo "::error::iOSVolume/Home Grid Up native settings pages did not compile."; exit 1; }
           test -f "$W/cls/com/controlcenter/lite/HomeGridUpBootstrap.class" \
             || { echo "::error::Home Grid Up preference bridge did not compile."; exit 1; }
+          test -f "$W/cls/com/my/homegridup/MainHook.class" \
+            && test -f "$W/cls/com/my/homegridup/Renamer.class" \
+            || { echo "::error::Original Home Grid Up Java hook sources did not compile."; exit 1; }
           test -f "$W/cls/com/controlcenter/lite/UnifiedEntry.class" \
             || { echo "::error::The single unified LSPosed entry point did not compile."; exit 1; }
+
+          for live_class in LiveBridge LiveHooks LiveContract LiveGate OrvexSettings StatusBarRefresh AnimatorScale; do
+            test -f "$W/cls/com/controlcenter/lite/$live_class.class" \
+              || { echo "::error::$live_class did not compile; settings would not apply live."; exit 1; }
+          done
+
+          # The rewritten engine smali must match LiveGate's method descriptors exactly.
+          javap -s -p -classpath "$W/cls:$W/stubcls" com.controlcenter.lite.LiveGate \
+            > "$W/LiveGate.javap"
+          python3 "$SOURCE_ROOT/tools/verify_live_gate.py" --javap "$W/LiveGate.javap"
 
           # Verify the dispatcher exposes all legacy lifecycle methods before D8.
           javap -classpath "$W/cls:$W/stubcls" -p com.controlcenter.lite.UnifiedEntry \
@@ -649,22 +670,7 @@ jobs:
             INJECTED_DEX+=("$target")
           done
 
-          # Preserve the original Home Grid Up hook bytecode as its own DEX
-          # payload. The bootstrap redirects its preference reader to iOS Extra.
-          mapfile -t HOMEGRID_DEX_FILES < <(
-            find "$SOURCE_ROOT/integrations/homegridup" -maxdepth 1 -type f -name 'classes*.dex' -printf '%p\n' | sort -V
-          )
-          if [ "${#HOMEGRID_DEX_FILES[@]}" -ne 2 ]; then
-            echo "::error::Expected the complete two-file Home Grid Up DEX payload; found ${#HOMEGRID_DEX_FILES[@]}."
-            exit 1
-          fi
-          for source_dex in "${HOMEGRID_DEX_FILES[@]}"; do
-            test -s "$source_dex"
-            N=$((N + 1))
-            target="classes${N}.dex"
-            cp "$source_dex" "$W/inject/$target"
-            INJECTED_DEX+=("$target")
-          done
+          # Home Grid Up is compiled from its original Java source above; no stale prebuilt DEX is injected.
 
           # Add the iOSVolume System UI hook/provider DEX built from source.
           mapfile -t VOLUME_DEX_FILES < <(
@@ -693,7 +699,7 @@ jobs:
           # legacy Xposed loader entry and does not ship modern LibXposed metadata.
           (cd "$W/inject" && zip -q -X "$UNSIGNED_APK" "${INJECTED_DEX[@]}")
 
-          echo "Injected ${#DEX_OUTPUTS[@]} iOS Extra Java DEX file(s), ${#HOMEGRID_DEX_FILES[@]} Home Grid Up DEX file(s), ${#VOLUME_DEX_FILES[@]} iOSVolume source DEX file(s), and Control Center 3.85."
+          echo "Injected ${#DEX_OUTPUTS[@]} iOS Extra Java DEX file(s), ${#VOLUME_DEX_FILES[@]} iOSVolume source DEX file(s), and Control Center 3.85. Home Grid Up is compiled from source."
           echo "EXPECTED_DEX=$N" >> "$GITHUB_ENV"
           unzip -Z1 "$UNSIGNED_APK" | grep -E '^classes[0-9]*\.dex$' | sort -V
 
@@ -814,6 +820,12 @@ jobs:
             --require-class com.glass.ios26tilt.Gate \
             --require-class com.my.iosadds.MainHook \
             --require-class com.controlcenter.lite.HomeGridUpBootstrap \
+            --require-class com.controlcenter.lite.FixedLayoutProfile \
+            --require-class com.controlcenter.lite.DefaultProfile \
+            --forbid-prefix 'Lcom/controlcenter/lite/LiveEditorUi;' \
+            --forbid-prefix 'Lcom/controlcenter/lite/UiDesignerActivity;' \
+            --forbid-prefix 'Lcom/controlcenter/lite/UiDesignerOverlay;' \
+            --forbid-prefix 'Lcom/controlcenter/lite/LiveEditor;' \
             --require-class com.my.homegridup.MainHook \
             --forbid-prefix 'Lde/robv/android/xposed/' \
             "$VERIFY_DIR"/dex/classes*.dex
@@ -822,6 +834,10 @@ jobs:
             || { echo "::error::assets/xposed_init is missing."; exit 1; }
           grep -Fxq 'resources.arsc' "$VERIFY_DIR/apk-files.txt" \
             || { echo "::error::resources.arsc is missing."; exit 1; }
+          grep -Fxq 'assets/default_layout.json' "$VERIFY_DIR/apk-files.txt" \
+            || { echo "::error::default layout asset is missing."; exit 1; }
+          grep -Fxq 'assets/default_settings_backup.json' "$VERIFY_DIR/apk-files.txt" \
+            || { echo "::error::default settings backup asset is missing."; exit 1; }
           unzip -p "$APK" assets/xposed_init | grep -Fxq 'com.controlcenter.lite.UnifiedEntry' \
             || { echo "::error::the single UnifiedEntry loader is missing from xposed_init."; exit 1; }
           if unzip -p "$APK" assets/xposed_init | wc -l | grep -vq '^1$'; then
