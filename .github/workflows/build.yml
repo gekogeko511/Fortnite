@@ -16,8 +16,14 @@ permissions:
 
 jobs:
   build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [debug, release]
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
+    env:
+      BUILD_VARIANT: ${{ matrix.variant }}
 
     steps:
       - name: Checkout repository
@@ -79,6 +85,27 @@ jobs:
           fi
           echo "Using android-$API"
           echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-$API/android.jar" >> "$GITHUB_ENV"
+
+      - name: Resolve pinned R8 optimizer
+        shell: bash
+        run: |
+          set -euo pipefail
+          R8_ROOT="$RUNNER_TEMP/r8-resolver"
+          mkdir -p "$R8_ROOT"
+          cat > "$R8_ROOT/settings.gradle" <<'GRADLE'
+          rootProject.name = "ios-extra-r8-resolver"
+          GRADLE
+          cat > "$R8_ROOT/build.gradle" <<'GRADLE'
+          repositories { google(); mavenCentral() }
+          configurations { r8Tool }
+          dependencies { r8Tool 'com.android.tools:r8:8.13.17' }
+          tasks.register('copyR8', Copy) { from configurations.r8Tool; into layout.buildDirectory.dir('r8') }
+          GRADLE
+          gradle --no-daemon --console=plain -p "$R8_ROOT" copyR8
+          R8_JAR="$(find "$R8_ROOT/build/r8" -maxdepth 1 -type f -name '*.jar' -print -quit)"
+          test -s "$R8_JAR"
+          java -cp "$R8_JAR" com.android.tools.r8.R8 --version
+          echo "R8_JAR=$R8_JAR" >> "$GITHUB_ENV"
 
       - name: Download Apktool 2.9.3
         shell: bash
@@ -287,7 +314,13 @@ jobs:
           set -euo pipefail
           VOLUME_SOURCE="$SOURCE_ROOT/iosvolume"
           VOLUME_ROOT="$GITHUB_WORKSPACE/iosvolume-integration"
-          VOLUME_APK="$VOLUME_ROOT/app/build/outputs/apk/debug/app-debug.apk"
+          if [ "$BUILD_VARIANT" = "release" ]; then
+            VOLUME_APK="$VOLUME_ROOT/app/build/outputs/apk/release/app-release-unsigned.apk"
+            VOLUME_TASK="assembleRelease"
+          else
+            VOLUME_APK="$VOLUME_ROOT/app/build/outputs/apk/debug/app-debug.apk"
+            VOLUME_TASK="assembleDebug"
+          fi
           PAYLOAD="$GITHUB_WORKSPACE/volume_payload"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           test -s "$VOLUME_SOURCE/app/src/main/java/com/s23hype/iosvolume/ModuleMain.kt"
@@ -317,6 +350,26 @@ jobs:
               path.write_text(text, encoding="utf-8")
           PYKOTLIN
           ! grep -R -q 'org.jetbrains.kotlin.android' "$VOLUME_ROOT/build.gradle.kts" "$VOLUME_ROOT/app/build.gradle.kts"
+          if [ "$BUILD_VARIANT" = "release" ]; then
+            cp "$SOURCE_ROOT/tools/iosvolume-release.pro" "$VOLUME_ROOT/app/proguard-rules.pro"
+            python3 - "$VOLUME_ROOT/app/build.gradle.kts" <<'PYRELEASE'
+          import pathlib, re, sys
+          path = pathlib.Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          pattern = r'buildTypes\s*\{\s*debug\s*\{\s*isMinifyEnabled\s*=\s*false\s*\}\s*\}'
+          replacement = """buildTypes {
+              debug { isMinifyEnabled = false }
+              release {
+                  isMinifyEnabled = true
+                  proguardFiles(getDefaultProguardFile(\"proguard-android-optimize.txt\"), \"proguard-rules.pro\")
+              }
+          }"""
+          updated, count = re.subn(pattern, replacement, text, count=1)
+          if count != 1:
+              raise SystemExit("Could not add the isolated Release minification configuration.")
+          path.write_text(updated, encoding="utf-8")
+          PYRELEASE
+          fi
           rm -f \
             "$VOLUME_ROOT/app/src/main/java/com/s23hype/iosvolume/MainActivity.kt" \
             "$VOLUME_ROOT/app/src/main/java/com/s23hype/iosvolume/WelcomeFlow.kt" \
@@ -353,7 +406,7 @@ jobs:
           test -s "$VOLUME_ROOT/app/libs/xposed-api-stubs.jar"
 
           gradle --no-daemon --stacktrace --max-workers=2 --console=plain \
-            -p "$VOLUME_ROOT" :app:assembleDebug \
+            -p "$VOLUME_ROOT" ":app:$VOLUME_TASK" \
             2>&1 | tee "$GITHUB_WORKSPACE/dist/iosvolume-gradle.log"
           test -s "$VOLUME_APK"
 
@@ -638,7 +691,9 @@ jobs:
             || { echo "::error::IntegrationPages does not read the runtime Page.id field; new routes would be inlined or lost."; exit 1; }
           echo "Verified: all migrated page builders dispatch using runtime Page.id values."
 
-          # Convert only app classes to DEX; the Xposed stubs stay compile-time-only.
+          # Convert app classes to DEX. Debug uses D8 unchanged; Release uses
+          # R8 obfuscation only, with shrinking/optimization disabled to avoid
+          # removing reflective LSPosed entry points or changing hook behavior.
           mapfile -d '' -t APP_CLASSES < <(
             find "$W/cls" -type f -name '*.class' -print0 | sort -z
           )
@@ -646,12 +701,23 @@ jobs:
             echo "::error::Java compilation produced no class files."
             exit 1
           fi
-          "$BT/d8" --release --min-api 33 \
-            --lib "$ANDROID_JAR" \
-            --classpath "$W/stubcls" \
-            --output "$W/dex" \
-            "${APP_CLASSES[@]}" \
-            2>&1 | tee "$GITHUB_WORKSPACE/dist/d8.log"
+          if [ "$BUILD_VARIANT" = "release" ]; then
+            java -cp "$R8_JAR" com.android.tools.r8.R8 --release --min-api 33 \
+              --lib "$ANDROID_JAR" \
+              --classpath "$W/stubcls" \
+              --pg-conf "$SOURCE_ROOT/tools/r8-release.pro" \
+              --pg-map-output "$GITHUB_WORKSPACE/dist/iosadds-mapping.txt" \
+              --output "$W/dex" \
+              "${APP_CLASSES[@]}" \
+              2>&1 | tee "$GITHUB_WORKSPACE/dist/r8-iosadds.log"
+          else
+            "$BT/d8" --release --min-api 33 \
+              --lib "$ANDROID_JAR" \
+              --classpath "$W/stubcls" \
+              --output "$W/dex" \
+              "${APP_CLASSES[@]}" \
+              2>&1 | tee "$GITHUB_WORKSPACE/dist/d8.log"
+          fi
 
           mapfile -t DEX_OUTPUTS < <(
             find "$W/dex" -maxdepth 1 -type f -name '*.dex' -printf '%f\n' | sort -V
@@ -722,7 +788,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          SIGNED_APK="$GITHUB_WORKSPACE/dist/iOS-Extra.apk"
+          SIGNED_APK="$GITHUB_WORKSPACE/dist/iOS-Extra-${BUILD_VARIANT}.apk"
           ALIGNED_APK="$GITHUB_WORKSPACE/dist/iOS-Extra-aligned.apk"
 
           HAS_KEYSTORE=false
@@ -772,7 +838,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APK="$GITHUB_WORKSPACE/dist/iOS-Extra.apk"
+          APK="$GITHUB_WORKSPACE/dist/iOS-Extra-${BUILD_VARIANT}.apk"
           VERIFY_DIR="$RUNNER_TEMP/ios-extra-verify"
           mkdir -p "$VERIFY_DIR"
           test -s "$APK"
@@ -913,7 +979,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: iOS-Extra-apk
-          path: dist/iOS-Extra.apk
+          name: iOS-Extra-${{ matrix.variant }}-apk
+          path: dist/iOS-Extra-${{ matrix.variant }}.apk
           if-no-files-found: error
           retention-days: 30
