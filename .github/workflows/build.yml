@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       project_path:
-        description: "Exact project directory or ZIP path relative to the repository root (use this when several versions exist)."
+        description: "Exact project directory or ZIP path relative to the repository root. The merged iLauncher ZIP is auto-selected when present."
         required: false
         type: string
         default: ""
@@ -45,46 +45,40 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Install Android build-tools
+      - name: Install required Android build-tools 36.0.0
         shell: bash
         run: |
           set -euo pipefail
-          BT_VER=""
-          for v in 36.0.0 35.0.0 34.0.0 33.0.2; do
-            if sdkmanager --install "build-tools;$v" >/dev/null 2>&1 \
-               && [ -x "$ANDROID_HOME/build-tools/$v/zipalign" ] \
-               && [ -x "$ANDROID_HOME/build-tools/$v/apksigner" ] \
-               && [ -x "$ANDROID_HOME/build-tools/$v/aapt2" ] \
-               && [ -x "$ANDROID_HOME/build-tools/$v/d8" ]; then
-              BT_VER="$v"
-              break
-            fi
-          done
-          if [ -z "$BT_VER" ]; then
-            echo "::error::Could not install a complete Android build-tools package (zipalign, apksigner, aapt2, d8)."
+          BT_VER="36.0.0"
+          if ! sdkmanager --install "build-tools;$BT_VER"; then
+            echo "::error::Android Build Tools 36.0.0 are required by AGP 9.5.0; refusing to fall back to an incompatible older package."
             exit 1
           fi
-          echo "Using build-tools $BT_VER"
+          for tool in zipalign apksigner aapt2 d8; do
+            if [ ! -x "$ANDROID_HOME/build-tools/$BT_VER/$tool" ]; then
+              echo "::error::Required Build Tools executable is missing: $tool"
+              exit 1
+            fi
+          done
+          echo "Using required build-tools $BT_VER"
           echo "BT=$ANDROID_HOME/build-tools/$BT_VER" >> "$GITHUB_ENV"
 
-      - name: Install Android platform (android.jar for Java compile)
+      - name: Install required Android platform 36
         shell: bash
         run: |
           set -euo pipefail
-          API=""
-          for v in 36 35 34 33; do
-            if sdkmanager --install "platforms;android-$v" >/dev/null 2>&1 \
-               && [ -f "$ANDROID_HOME/platforms/android-$v/android.jar" ]; then
-              API="$v"
-              break
-            fi
-          done
-          if [ -z "$API" ]; then
-            echo "::error::Could not install an Android platform with android.jar."
+          API="36"
+          if ! sdkmanager --install "platforms;android-$API"; then
+            echo "::error::Android platform 36 is required by iosvolume compileSdk 36; refusing to fall back to an older platform."
+            exit 1
+          fi
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-$API/android.jar"
+          if [ ! -s "$ANDROID_JAR" ]; then
+            echo "::error::android.jar for API 36 was not installed."
             exit 1
           fi
           echo "Using android-$API"
-          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-$API/android.jar" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_JAR" >> "$GITHUB_ENV"
 
       - name: Resolve pinned R8 optimizer
         shell: bash
@@ -137,15 +131,34 @@ jobs:
               && [ -f "$candidate/AndroidManifest.xml" ] \
               && [ -s "$candidate/assets/xposed_init" ] \
               && [ -f "$candidate/iosadds/app/src/main/java/com/my/iosadds/MainHook.java" ] \
+              && [ -f "$candidate/iosadds/app/src/main/java/com/controlcenter/lite/UnifiedEntry.java" ] \
               && [ -f "$candidate/iosadds/app/src/main/java/com/controlcenter/lite/ExternalPages.java" ] \
               && [ -f "$candidate/iosadds/app/src/main/java/com/controlcenter/lite/IosAddsPages.java" ] \
               && [ -f "$candidate/iosadds/app/src/main/java/com/controlcenter/lite/IntegrationPages.java" ] \
               && [ -f "$candidate/iosadds/app/src/main/java/com/controlcenter/lite/HomeGridUpBootstrap.java" ] \
+              && [ -f "$candidate/iosadds/app/src/main/java/com/my/homegridup/MainHook.java" ] \
+              && [ -f "$candidate/iosadds/app/src/main/java/com/my/homegridup/Renamer.java" ] \
+              && [ -f "$candidate/iosadds/xposed-stub/src/main/java/de/robv/android/xposed/IXposedHookLoadPackage.java" ] \
               && [ -f "$candidate/iosvolume/app/src/main/java/com/s23hype/iosvolume/ModuleMain.kt" ] \
-              && [ -s "$candidate/iosadds/app/src/main/java/com/my/homegridup/MainHook.java" ] \
-              && [ -s "$candidate/iosadds/app/src/main/java/com/my/homegridup/Renamer.java" ] \
+              && [ -f "$candidate/iosvolume/app/build.gradle.kts" ] \
+              && [ -f "$candidate/iosvolume/build.gradle.kts" ] \
+              && [ -f "$candidate/iosvolume/settings.gradle.kts" ] \
+              && [ -f "$candidate/iosvolume/gradle.properties" ] \
+              && [ -s "$candidate/tools/prune_known_duplicate_smali.py" ] \
+              && [ -s "$candidate/tools/iosvolume-release.pro" ] \
+              && [ -s "$candidate/tools/r8-release.pro" ] \
+              && [ -s "$candidate/tools/dex_verify.py" ] \
+              && [ -s "$candidate/tools/verify_dex_classes.py" ] \
               && [ -s "$candidate/tools/verify_integrations.py" ] \
-              && [ -s "$candidate/tools/verify_settings_migration.py" ]
+              && [ -s "$candidate/tools/verify_settings_migration.py" ] \
+              && [ -s "$candidate/tools/verify_language_integration.py" ] \
+              && [ -s "$candidate/tools/verify_live_config.py" ] \
+              && [ -s "$candidate/tools/verify_live_gate.py" ] \
+              && [ -s "$candidate/tools/verify_controlcenter_385.py" ] \
+              && [ -s "$candidate/tools/run_jvm_tests.sh" ] \
+              && [ -s "$candidate/modules/controlcenter-3.85/classes.dex" ] \
+              && [ -s "$candidate/assets/default_layout.json" ] \
+              && [ -s "$candidate/assets/default_settings_backup.json" ]
           }
 
           find_project_inside() {
@@ -179,6 +192,13 @@ jobs:
 
           PROJECT_ROOT=""
           REQUESTED="${REQUESTED_PROJECT_PATH:-}"
+          # Prefer the exact merged source archive produced for this project.
+          # This prevents an older project ZIP or extracted copy in the repository
+          # from making automatic push builds ambiguous. Explicit input still wins.
+          if [ -z "$REQUESTED" ] && [ -f "$GITHUB_WORKSPACE/iOS-Extra-iLauncher-Merged.zip" ]; then
+            REQUESTED="iOS-Extra-iLauncher-Merged.zip"
+            echo "Auto-selecting the merged iLauncher source archive: $REQUESTED"
+          fi
           if [ -n "$REQUESTED" ]; then
             REQUESTED_PATH="$GITHUB_WORKSPACE/$REQUESTED"
             if [ -d "$REQUESTED_PATH" ]; then
@@ -231,15 +251,33 @@ jobs:
                      && grep -qE '(^|/)AndroidManifest\.xml$' "$zip_list" \
                      && grep -qE '(^|/)assets/xposed_init$' "$zip_list" \
                      && grep -qE '(^|/)iosadds/app/src/main/java/com/my/iosadds/MainHook\.java$' "$zip_list" \
+                     && grep -qE '(^|/)iosadds/app/src/main/java/com/controlcenter/lite/UnifiedEntry\.java$' "$zip_list" \
                      && grep -qE '(^|/)iosadds/app/src/main/java/com/controlcenter/lite/ExternalPages\.java$' "$zip_list" \
                      && grep -qE '(^|/)iosadds/app/src/main/java/com/controlcenter/lite/IosAddsPages\.java$' "$zip_list" \
                      && grep -qE '(^|/)iosadds/app/src/main/java/com/controlcenter/lite/IntegrationPages\.java$' "$zip_list" \
                      && grep -qE '(^|/)iosadds/app/src/main/java/com/controlcenter/lite/HomeGridUpBootstrap\.java$' "$zip_list" \
-                     && grep -qE '(^|/)iosvolume/app/src/main/java/com/s23hype/iosvolume/ModuleMain\.kt$' "$zip_list" \
                      && grep -qE '(^|/)iosadds/app/src/main/java/com/my/homegridup/MainHook\.java$' "$zip_list" \
                      && grep -qE '(^|/)iosadds/app/src/main/java/com/my/homegridup/Renamer\.java$' "$zip_list" \
+                     && grep -qE '(^|/)iosadds/xposed-stub/src/main/java/de/robv/android/xposed/IXposedHookLoadPackage\.java$' "$zip_list" \
+                     && grep -qE '(^|/)iosvolume/app/src/main/java/com/s23hype/iosvolume/ModuleMain\.kt$' "$zip_list" \
+                     && grep -qE '(^|/)iosvolume/app/build\.gradle\.kts$' "$zip_list" \
+                     && grep -qE '(^|/)iosvolume/build\.gradle\.kts$' "$zip_list" \
+                     && grep -qE '(^|/)iosvolume/settings\.gradle\.kts$' "$zip_list" \
+                     && grep -qE '(^|/)tools/prune_known_duplicate_smali\.py$' "$zip_list" \
+                     && grep -qE '(^|/)tools/iosvolume-release\.pro$' "$zip_list" \
+                     && grep -qE '(^|/)tools/r8-release\.pro$' "$zip_list" \
+                     && grep -qE '(^|/)tools/dex_verify\.py$' "$zip_list" \
+                     && grep -qE '(^|/)tools/verify_dex_classes\.py$' "$zip_list" \
                      && grep -qE '(^|/)tools/verify_integrations\.py$' "$zip_list" \
-                     && grep -qE '(^|/)tools/verify_settings_migration\.py$' "$zip_list"; then
+                     && grep -qE '(^|/)tools/verify_settings_migration\.py$' "$zip_list" \
+                     && grep -qE '(^|/)tools/verify_language_integration\.py$' "$zip_list" \
+                     && grep -qE '(^|/)tools/verify_live_config\.py$' "$zip_list" \
+                     && grep -qE '(^|/)tools/verify_live_gate\.py$' "$zip_list" \
+                     && grep -qE '(^|/)tools/verify_controlcenter_385\.py$' "$zip_list" \
+                     && grep -qE '(^|/)tools/run_jvm_tests\.sh$' "$zip_list" \
+                     && grep -qE '(^|/)modules/controlcenter-3\.85/classes\.dex$' "$zip_list" \
+                     && grep -qE '(^|/)assets/default_layout\.json$' "$zip_list" \
+                     && grep -qE '(^|/)assets/default_settings_backup\.json$' "$zip_list"; then
                     printf '%s\0' "$zip_file"
                   fi
                 fi
@@ -285,7 +323,11 @@ jobs:
             --exclude='./docs' \
             --exclude='./dist' \
             --exclude='./iosadds' \
+            --exclude='./iosvolume' \
             --exclude='./modules' \
+            --exclude='./tools' \
+            --exclude='./kotlin' \
+            --exclude='./integrations' \
             --exclude='./build_project' \
             --exclude='./extracted_project' \
             --exclude='./MERGE_REPORT.md' \
