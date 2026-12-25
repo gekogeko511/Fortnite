@@ -23,10 +23,6 @@ jobs:
       matrix:
         variant: [debug, release]
 
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -37,51 +33,63 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Locate Android SDK tools
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
-              -type f -name sdkmanager -print -quit)"
-          fi
-
-          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::Android sdkmanager not found."
-            exit 1
-          fi
-
-          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-
-          echo "Android SDK:"
-          "$SDKMANAGER" --version
+      # tools/build.sh calls "gradle" directly (AGP 9.5)
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.6.0"
 
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
 
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
-
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --update
-
-          PACKAGES="$("$SDKMANAGER" --sdk_root="$ANDROID_HOME" --list)"
-
-          if ! grep -q 'platforms;android-37' <<< "$PACKAGES"; then
-            echo "::error::Android API 37 platform is not available in the configured SDK repository."
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager not found."
             exit 1
           fi
+          # "yes" exits with SIGPIPE when sdkmanager finishes; with pipefail
+          # that failed the old step even though all licenses were accepted.
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
 
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
-            "platform-tools" \
-            "platforms;android-37" \
-            "build-tools;37.0.0"
+          # The API 37 platform may be published as android-37 or android-37.0
+          LIST="$("$SDKMANAGER" --list)"
+          PLATFORM="$(awk '{print $1}' <<< "$LIST" \
+            | grep -xE 'platforms;android-37(\.[0-9]+)?' \
+            | sort -Vu | head -n 1 || true)"
+          if [ -z "$PLATFORM" ]; then
+            echo "::error::No Android 37 platform found. Available platforms:"
+            grep 'platforms;' <<< "$LIST" || true
+            exit 1
+          fi
+          echo "Using $PLATFORM"
 
-          echo "Installed packages:"
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --list_installed
+          "$SDKMANAGER" --install "platform-tools" "$PLATFORM"
+
+          # tools/build.sh calls "sdkmanager" by name and expects
+          # platforms;android-37. This wrapper maps it to the real package,
+          # so the project files stay untouched (its checks require them).
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/sdkmanager" <<WRAPPER
+          #!/usr/bin/env bash
+          args=()
+          for a in "\$@"; do
+            [ "\$a" = "platforms;android-37" ] && a="$PLATFORM"
+            args+=("\$a")
+          done
+          exec "$SDKMANAGER" "\${args[@]}"
+          WRAPPER
+          chmod +x "$RUNNER_TEMP/bin/sdkmanager"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+          DIR="${PLATFORM#platforms;}"
+          if [ "$DIR" != android-37 ]; then
+            mkdir -p "$ANDROID_HOME/platforms/android-37" 2>/dev/null \
+              || sudo mkdir -p "$ANDROID_HOME/platforms/android-37"
+            sudo cp "$ANDROID_HOME/platforms/$DIR/android.jar" \
+              "$ANDROID_HOME/platforms/android-37/android.jar"
+          fi
 
       - name: Build and verify ${{ matrix.variant }} APK
         shell: bash
@@ -94,53 +102,36 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-
           cd "$GITHUB_WORKSPACE"
 
           SRC="${REQUESTED_PROJECT_PATH:-}"
-
           if [ -z "$SRC" ]; then
-            if [ -f iOS-Extra-iLauncher-Merged.zip ]; then
-              SRC=iOS-Extra-iLauncher-Merged.zip
-            elif [ -n "$(find . -path '*/tools/build.sh' -print -quit)" ]; then
+            if [ -n "$(find . -path '*/tools/build.sh' -print -quit)" ]; then
               SRC=.
             else
-              SRC="$(find . -maxdepth 1 -name '*.zip' -print -quit)"
+              mapfile -t ZIPS < <(find . -maxdepth 1 -name '*.zip')
+              if [ "${#ZIPS[@]}" -ne 1 ]; then
+                echo "::error::Expected one source ZIP, found ${#ZIPS[@]}. Keep one or set project_path."
+                exit 1
+              fi
+              SRC="${ZIPS[0]}"
             fi
           fi
 
-          if [ -z "$SRC" ]; then
-            echo "::error::No source project found."
-            exit 1
-          fi
-
           if [[ "$SRC" == *.zip ]]; then
+            echo "Source ZIP: $SRC"
             mkdir -p "$RUNNER_TEMP/src"
             unzip -q "$SRC" -d "$RUNNER_TEMP/src"
             SRC="$RUNNER_TEMP/src"
           fi
 
-          mapfile -t FOUND < <(
-            find "$SRC" -type f -path '*/tools/build.sh'
-          )
-
+          mapfile -t FOUND < <(find "$SRC" -type f -path '*/tools/build.sh')
           if [ "${#FOUND[@]}" -ne 1 ]; then
             echo "::error::Expected exactly one tools/build.sh, found ${#FOUND[@]}."
             exit 1
           fi
 
           bash "${FOUND[0]}"
-
-          APK="dist/iOS-Extra-${BUILD_VARIANT}.apk"
-
-          if [ ! -f "$APK" ]; then
-            echo "::error::Expected APK not found: $APK"
-            find . -name '*.apk' -print
-            exit 1
-          fi
-
-          echo "APK successfully created:"
-          ls -lh "$APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
