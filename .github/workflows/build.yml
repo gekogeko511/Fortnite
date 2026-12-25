@@ -17,18 +17,47 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 50
+
     strategy:
       fail-fast: false
       matrix:
         variant: [debug, release]
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
-      - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '9.6.0' }
-      - uses: android-actions/setup-android@v3
-        with: { packages: platform-tools }
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | sdkmanager --licenses
+
+          sdkmanager --update
+
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          echo "Installed SDK packages:"
+          sdkmanager --list_installed
 
       - name: Build and verify ${{ matrix.variant }} APK
         shell: bash
@@ -41,25 +70,58 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
+
           cd "$GITHUB_WORKSPACE"
+
           SRC="${REQUESTED_PROJECT_PATH:-}"
+
           if [ -z "$SRC" ]; then
-            if [ -f iOS-Extra-iLauncher-Merged.zip ]; then SRC=iOS-Extra-iLauncher-Merged.zip
-            elif [ -n "$(find . -path '*/tools/build.sh' -print -quit)" ]; then SRC=.
-            else SRC="$(find . -maxdepth 1 -name '*.zip' -print -quit)"; fi
+            if [ -f iOS-Extra-iLauncher-Merged.zip ]; then
+              SRC=iOS-Extra-iLauncher-Merged.zip
+            elif [ -n "$(find . -path '*/tools/build.sh' -print -quit)" ]; then
+              SRC=.
+            else
+              SRC="$(find . -maxdepth 1 -name '*.zip' -print -quit)"
+            fi
           fi
+
+          if [ -z "$SRC" ]; then
+            echo "::error::No source project found."
+            exit 1
+          fi
+
           if [[ "$SRC" == *.zip ]]; then
+            mkdir -p "$RUNNER_TEMP/src"
             unzip -q "$SRC" -d "$RUNNER_TEMP/src"
             SRC="$RUNNER_TEMP/src"
           fi
-          mapfile -t FOUND < <(find "${SRC:-.}" -path '*/tools/build.sh')
+
+          mapfile -t FOUND < <(
+            find "$SRC" -path '*/tools/build.sh' -type f
+          )
+
           if [ "${#FOUND[@]}" -ne 1 ]; then
-            echo "::error::Multiple possible iOS Extra source versions were found, or none (matches: ${#FOUND[@]}). Set project_path."
+            echo "::error::Expected exactly one tools/build.sh, found ${#FOUND[@]}."
             exit 1
           fi
+
+          chmod +x "${FOUND[0]}"
+
           bash "${FOUND[0]}"
 
-      - uses: actions/upload-artifact@v4
+          APK="dist/iOS-Extra-${BUILD_VARIANT}.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "::error::APK not found: $APK"
+            find . -name '*.apk' -print
+            exit 1
+          fi
+
+          echo "APK created successfully:"
+          ls -lh "$APK"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: iOS-Extra-${{ matrix.variant }}-apk
           path: dist/iOS-Extra-${{ matrix.variant }}.apk
