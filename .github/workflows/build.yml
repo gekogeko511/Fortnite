@@ -20,6 +20,7 @@ jobs:
 
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         variant: [debug, release]
 
@@ -38,6 +39,26 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.6.0"
+
+      # Maven Central rate-limits GitHub runners (HTTP 429): use Google's mirror
+      - name: Use Maven Central mirror
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/mirror.gradle" <<'GRADLE'
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def useMirror = { repos ->
+            repos.configureEach { repo ->
+              if (repo.hasProperty('url') && repo.url.toString().contains('repo.maven.apache.org')) {
+                repo.url = uri(mirror)
+              }
+            }
+          }
+          beforeSettings { settings ->
+            useMirror(settings.pluginManagement.repositories)
+            useMirror(settings.dependencyResolutionManagement.repositories)
+          }
+          GRADLE
 
       - name: Install Android SDK packages
         shell: bash
@@ -131,7 +152,17 @@ jobs:
             exit 1
           fi
 
-          bash "${FOUND[0]}"
+          # Retry in case of a temporary download failure
+          for attempt in 1 2 3; do
+            if bash "${FOUND[0]}"; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              exit 1
+            fi
+            echo "::warning::Build attempt $attempt failed, retrying in 60s"
+            sleep 60
+          done
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
