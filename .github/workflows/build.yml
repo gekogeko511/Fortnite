@@ -129,6 +129,9 @@ jobs:
           if [ -z "$SRC" ]; then
             if [ -n "$(find . -path '*/tools/build.sh' -print -quit)" ]; then
               SRC=.
+              if [ -n "$(find . -maxdepth 1 -name '*.zip' -print -quit)" ]; then
+                echo "::warning::Building the unpacked project; ZIP files in the repository root are ignored. Set project_path to build a ZIP."
+              fi
             else
               mapfile -t ZIPS < <(find . -maxdepth 1 -name '*.zip')
               if [ "${#ZIPS[@]}" -ne 1 ]; then
@@ -148,7 +151,7 @@ jobs:
 
           mapfile -t FOUND < <(find "$SRC" -type f -path '*/tools/build.sh')
           if [ "${#FOUND[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one tools/build.sh, found ${#FOUND[@]}."
+            echo "::error::Multiple possible iOS Extra source versions were found, or none (tools/build.sh matches: ${#FOUND[@]}). Set project_path."
             exit 1
           fi
 
